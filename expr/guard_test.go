@@ -176,7 +176,8 @@ func TestNormalisation(t *testing.T) {
 		{uint32(6), 6.0}, {uint64(7), 7.0}, {int64(8), 8.0}, {uint(9), 9.0}, {[]string{"q"}, []any{"q"}},
 		{map[string]string{"k": "v"}, map[string]any{"k": "v"}},
 	} {
-		got := norm(c.in)
+		var got any
+		guarded(t, "norm", func() { got = norm(c.in) })
 		if _, ok := got.([]any); ok { // elements are normalised on access
 			if reflect.DeepEqual(got, c.want) || len(got.([]any)) == len(c.want.([]any)) {
 				continue

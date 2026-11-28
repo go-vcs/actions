@@ -210,10 +210,7 @@ func property(recv any, name string) any {
 		}
 		return out
 	}
-	m, ok := norm(recv).(map[string]any)
-	if !ok {
-		return nil
-	}
+	m, _ := norm(recv).(map[string]any) // a nil map reads as empty
 	if v, ok := m[name]; ok {
 		return v
 	}

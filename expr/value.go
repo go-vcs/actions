@@ -213,9 +213,7 @@ func sameKind(a, b any) bool {
 // objects are never equal (reference equality cannot hold across contexts).
 func Equal(a, b any) bool {
 	a, b = norm(a), norm(b)
-	if isComposite(a) || isComposite(b) {
-		return false
-	}
+	// Composites fall through to ToNumber, which is NaN for them: never equal.
 	if sameKind(a, b) {
 		switch x := a.(type) {
 		case nil:
@@ -231,21 +229,11 @@ func Equal(a, b any) bool {
 	return ToNumber(a) == ToNumber(b)
 }
 
-func isComposite(v any) bool {
-	switch v.(type) {
-	case []any, map[string]any:
-		return true
-	}
-	return false
-}
-
 // Compare implements < <= > >=; ok is false when either side is NaN or a
 // composite (the comparison is then false).
 func compareOrdered(a, b any) (c int, ok bool) {
 	a, b = norm(a), norm(b)
-	if isComposite(a) || isComposite(b) {
-		return 0, false
-	}
+	// Composites are NaN as numbers, hence unordered below.
 	if x, isS := a.(string); isS {
 		if y, isS2 := b.(string); isS2 {
 			return strings.Compare(strings.ToLower(x), strings.ToLower(y)), true

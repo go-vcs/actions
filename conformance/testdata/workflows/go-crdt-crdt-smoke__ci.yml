@@ -1,0 +1,635 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# ⛔ Every setup-go step below reads go.mod. There is no Go version in this
+# file, deliberately: this comment used to say "Track the latest stable Go
+# (org convention). go.mod floor is 1.26.4." and it was wrong twice over -- the
+# directive was 1.27.2, not 1.26.4, and the lanes pinned a literal rather than
+# tracking anything. A number here is the second place the version is written,
+# which is what the vulnerability lane's own comment argues against.
+jobs:
+  # Every file must be gofmt-clean.
+  gofmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::these files are not gofmt-clean:"; echo "$unformatted"
+            exit 1
+          fi
+
+      # A workflow whose shell is broken is still valid YAML. An edit that split
+      # one of these run blocks in half parsed fine, passed a yaml.safe_load
+      # check, and only failed on the runner with "unexpected end of file". So
+      # the shell is parsed here too, which is the control that catches it.
+      # A workflow whose shell is broken is still valid YAML: an edit here split
+      # a run block between a loop's body and its `done`, parsed, and failed on
+      # the runner (#138).
+      #
+      # actionlint is the tool for this and it already existed -- a Go program
+      # that runs shellcheck over every run block and also checks the workflow's
+      # schema, its expressions and its runner labels. Two things measured on
+      # 2026-10-08 before trusting it: at the default severity it fails on
+      # STYLE, so shellcheck is asked for errors only, where it still catches an
+      # unclosed loop (SC1061/SC1062/SC1072) and an unterminated heredoc
+      # (SC1044/SC1072/SC1073); and it SKIPS shellcheck silently when it cannot
+      # find it -- exit 0, no output -- so its presence is asserted first.
+      - name: Every run block must parse as shell
+        run: |
+          command -v shellcheck >/dev/null || {
+            echo "::error::shellcheck is not installed, and actionlint would skip it and pass"
+            exit 1
+          }
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -shellcheck="shellcheck -S error" .github/workflows/ci.yml
+
+  vulnerabilities:
+    name: known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install govulncheck and the gate that judges it
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          # ⛔ THE JUDGE IS THE WORST PLACE FOR A STALE PIN. This read v0.84.1
+          # while the module was at v0.125.0 -- forty-one minor versions of the
+          # thing that decides what a vulnerability finding means. Renovate's
+          # open proposal was v0.121.0, already behind by the time it was read:
+          # a version inside a `run:` block is seen by no manager, and the
+          # organisation's one customManager matches `go install <mod>@vN`,
+          # which is why this one at least gets offered at all.
+          #
+          # ⭐ What the lane GAINS at v0.125.0, read from its --help rather
+          # than assumed: --max-db-age, which refuses a scan whose vulnerability
+          # database is older than 504h, and a summary line stating the
+          # toolchain, the database's date and how many advisories were in it.
+          #
+          # ⚠ That closes the way a stale DATABASE could be believed, and not
+          # more than that. A review caught this comment claiming it was "the
+          # remaining way this lane could pass for the wrong reason", which is
+          # false: `govulncheck@latest` floats, so two runs can disagree, and
+          # `|| true` on the scan is answered by vulngate's config-and-SBOM
+          # check rather than by anything here. A gate's own comment
+          # overstating its reach is how the next reader stops looking.
+          go install github.com/go-fleettools/fleettools/cmd/vulngate@v0.149.0
+      - name: Scan, and judge the findings rather than the exit status
+        run: |
+          # This module requires nothing, so the subject is the standard
+          # library: the half nobody thinks to scan, and the half a toolchain
+          # bump changes underneath you.
+          #
+          # The exit status is not the gate. Measured in the sibling repository
+          # on GO-2026-6443, govulncheck exits 0 over an advisory it decides a
+          # module does not call. vulngate reads the findings instead. It lives
+          # in go-fleettools/fleettools rather than in tools/ here because this
+          # repository and go-crdt/collab each held a byte-identical copy, so a
+          # fix had to be applied twice.
+          #
+          # ⛔ `|| true` AND NO pipefail, deliberately. The default shell here is
+          # `bash -e`, so without this a non-zero govulncheck aborts the step
+          # BEFORE the gate runs -- which hands the lane straight back to the
+          # exit status the gate exists not to read. An unread scan is caught by
+          # vulngate instead, which believes a run only when it carried a config
+          # and an SBOM.
+          #
+          # ⛔ --go holds the scan to the toolchain it ACTUALLY RAN UNDER, from
+          # `go env GOVERSION` rather than a literal. A literal is a second place
+          # the version is written, and the one that drifts from the toolchain
+          # this job resolves. Standard library findings are decided by one
+          # version, so a lane that silently resolved another answered a
+          # different question -- which is this job's whole subject.
+          #
+          # ⚠ TWO DASHES, and it used to be one. vulngate's own --help says the
+          # single-dash spelling is accepted with a warning on stderr and "that
+          # shim will not outlive the next major", naming thirteen fleet lanes
+          # that still call it the old way. A lane whose correctness rests on a
+          # compatibility shim is a lane that breaks on an upgrade nobody
+          # connected to it, so this one stops resting on it.
+          #
+          # This shape is go-fleettools/fleettools#71's, which wired the same
+          # gate into its own repository and got these two right first.
+          govulncheck -format json ./... > findings.json || true
+          test -s findings.json || { echo "::error::govulncheck wrote nothing at all"; exit 1; }
+          # ⛔ THE PIN IS READ INTO A VARIABLE AND CHECKED, because an empty
+          # --go is ACCEPTED: vulngate's help says it then "accepts whatever it
+          # reports", which is the one question this step exists to ask.
+          # Measured: `vulngate --go "" findings.json` exits 0 and prints the
+          # same line as a pinned run, so the loss is invisible. A command
+          # substitution that fails inside an argument does not trip `bash -e`,
+          # so without this the pin could drop in silence.
+          goversion="$(go env GOVERSION)"
+          test -n "$goversion" || { echo "::error::go env GOVERSION printed nothing, so the scan would be judged against no toolchain"; exit 1; }
+          vulngate --go "$goversion" findings.json
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go version
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race ./...
+      - name: Test + 100% coverage gate
+        shell: bash
+        run: |
+          COVERPKG=$(go list ./... | paste -sd, -)
+          go test -coverpkg="$COVERPKG" -coverprofile=cover.out ./...
+          go tool cover -func=cover.out | tail -n 25
+          "$GITHUB_WORKSPACE/.github/coverage-gate.sh" cover.out
+
+  # The point of writing the merge logic in Go is that the browser runs the same
+  # code. This job proves it: the whole suite, convergence properties included,
+  # executed as WebAssembly under node.
+  wasm:
+    name: js/wasm (node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Test as WebAssembly
+        run: |
+          GOOS=js GOARCH=wasm go test \
+            -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./...
+
+  # Replay a real editing history: 259 778 edits recorded from someone writing a
+  # paper, against the text they are known to produce. It is the common yardstick
+  # for text CRDTs, and a correctness test no synthetic case reproduces — a
+  # quarter of a million edits at positions a real person chose, with the answer
+  # given in advance. The timings it prints are the ones in docs/performance.md.
+  editing-trace:
+    name: real editing trace
+    runs-on: ubuntu-latest
+    env:
+      CRDT_TRACE: automerge-paper.json.gz
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Cache the trace
+        id: trace
+        uses: actions/cache@v6
+        with:
+          path: automerge-paper.json.gz
+          key: editing-trace-automerge-paper-v1
+      - name: Fetch the trace
+        if: steps.trace.outputs.cache-hit != 'true'
+        run: curl -sfLO https://raw.githubusercontent.com/josephg/editing-traces/master/sequential_traces/automerge-paper.json.gz
+      # The whole suite, not one test of it.
+      #
+      # Several tests skip when CRDT_TRACE is unset, and this is the only lane
+      # that sets it. Naming one of them here meant the others never ran
+      # anywhere: TestSnapshotBudget was failing on main for two releases —
+      # the columnar format added nine column lengths it did not account for —
+      # and no lane could see it. A gate that runs one test is a gate that
+      # hides the rest.
+      - name: Replay it
+        run: |
+          # The trace tests skip when CRDT_TRACE is unset, so prove they did not.
+          go test -v ./... | tee trace.log
+          grep -q 'edits in' trace.log || {
+            echo "::error::the editing-trace replay did not run"; exit 1; }
+          grep -q 'runs over' trace.log || {
+            echo "::error::the snapshot budget did not run"; exit 1; }
+      - name: Time it
+        run: go test -run '^$' -bench EditingTrace -benchtime 3x ./...
+
+  # Run the suite on the supported 64-bit targets. amd64/arm64 run natively;
+  # the rest run under qemu-user. A CRDT has to agree with itself across
+  # architectures — a replica on s390x and one on amd64 are peers in the same
+  # session only if they write the same bytes.
+  #
+  # That comparison is real and it is in the suite these lanes run:
+  # TestTheEncodingIsTheSameBytesEverywhere builds one document from a fixed
+  # script and compares its snapshot against testdata/golden-composite.snapshot,
+  # so every lane is compared against the SAME file rather than against itself.
+  # Big-endian s390x and little-endian amd64 agreeing with that file is the two
+  # of them agreeing with each other. (This comment used to claim the lanes
+  # exchanged a snapshot and compared it byte for byte; nothing did, until the
+  # golden file.)
+  arch-native:
+    name: arch ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    label: amd64 }
+          - { os: ubuntu-24.04-arm, label: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go env GOARCH && go test ./...
+
+  # The 32-bit targets, built and vetted rather than run: qemu-user for them is
+  # another install and another hour, and what a 32-bit target risks is a width,
+  # not a behaviour — an int64 narrowed to int, a length that wraps. The
+  # compiler catches those, and until this lane existed nothing did: the
+  # structured package's tests could not be BUILT for any 32-bit GOARCH (a
+  # 1<<60 constant), so a lane added later would have failed before running
+  # anything.
+  arch-32bit:
+    name: arch ${{ matrix.goarch }} (build)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [386, arm, mips]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build and vet, tests included
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build ./...
+          go vet ./...
+          go test -c -o /dev/null ./...
+          go test -c -o /dev/null ./structured
+          go test -c -o /dev/null ./awareness
+
+  arch-qemu:
+    name: arch ${{ matrix.goarch }} (qemu)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: riscv64, qemu: qemu-riscv64-static }
+          - { goarch: loong64, qemu: qemu-loongarch64-static }
+          - { goarch: ppc64le, qemu: qemu-ppc64le-static }
+          - { goarch: s390x,   qemu: qemu-s390x-static }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # apt has sat on this step for the better part of an hour, more than once,
+      # on nothing this repository does. It is bounded and retried rather than
+      # waited on, and bounding it is what identified the culprit: three
+      # attempts of ten minutes each produced not one line of output from
+      # apt-get update, while the install itself was never reached.
+      #
+      # The runner image already ships apt's package lists, so the install
+      # usually needs no refresh at all. It is tried on the lists that are there
+      # first, and they are only refreshed if that was not enough. apt is also
+      # told to give up on a stuck mirror rather than sit on it, which is what
+      # made the outer timeout the only thing stopping it.
+      # ⛔ `qemu-user-static` is a VIRTUAL package on Ubuntu 26.04, which
+      # `ubuntu-latest` became on 2026-10-19, and apt refuses to choose between its
+      # two providers:
+      #
+      #   E: Package 'qemu-user-static' has no installation candidate
+      #
+      # ⚠ Installing a provider is NOT the fix: `qemu-user-binfmt` registers binfmt
+      # handlers, it does not ship the `qemu-<arch>-static` binaries this lane
+      # invokes. `qemu-user` ships the dynamic `qemu-<arch>`, which is all that
+      # `go test -exec` needs, so both are installed and BOTH NAMES are accepted
+      # below. go-tex/engine#645 has the full account.
+      - name: Install qemu user-mode emulators
+        run: |
+          apt=(-y -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          if timeout 240 sudo apt-get install "${apt[@]}" qemu-user qemu-user-binfmt; then
+            exit 0
+          fi
+          for attempt in 1 2; do
+            echo "::warning::the runner's package lists were not enough; refreshing them (attempt $attempt)"
+            timeout 240 sudo apt-get update "${apt[@]}" || true
+            sudo rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock /var/lib/dpkg/lock*
+            sudo dpkg --configure -a || true
+            if timeout 240 sudo apt-get install "${apt[@]}" qemu-user qemu-user-binfmt; then
+              exit 0
+            fi
+          done
+          echo "::error::qemu-user qemu-user-binfmt could not be installed"
+          exit 1
+      - name: Test under qemu (${{ matrix.goarch }})
+        run: |
+          base="${{ matrix.qemu }}"
+          q=""
+          for cand in "$base" "${base%-static}"; do
+            command -v "$cand" >/dev/null 2>&1 && q="$cand" && break
+          done
+          # ⛔ A missing emulator FAILS this lane. A lane that reports success for
+          # an architecture it never ran is the one outcome this matrix exists to
+          # rule out.
+          if [ -z "$q" ]; then
+            echo "::error::no qemu user emulator for ${{ matrix.goarch }} (looked for $base and ${base%-static})"
+            exit 1
+          fi
+          # Printed on purpose: without it, "ran under emulation" and "skipped" are
+          # indistinguishable from a green tick.
+          echo "running ${{ matrix.goarch }} under $q"
+          # ⛔⛔ THE TIMEOUT IS STATED BECAUSE THE DEFAULT IS 10 MINUTES AND THIS
+          # LANE LIVES NEAR IT. main went red on 2026-11-15 at 684af65 with
+          #
+          #   panic: test timed out after 10m0s
+          #   running tests: TestDeriveSiteIDAtEduGAINScale (1m28s)
+          #   FAIL github.com/go-crdt/crdt 600.135s
+          #
+          # and the commit before it was green, having touched nothing in this
+          # job: 684af65's diff is 43 lines inside the vulnerability job and
+          # names neither qemu nor timeout.
+          #
+          # ⭐ WHAT IT IS, measured per PACKAGE over the green run and a re-run
+          # of the red one -- and the timeout is per TEST BINARY, so these are
+          # the clocks that matter rather than the job's:
+          #
+          #   package      993138b green   684af65 attempt 2
+          #   root            276.028s        600.139s (timed out)
+          #   structured      102.606s        233.379s
+          #   awareness         0.217s          0.221s   <- the control
+          #
+          # Both working packages scaled by about 2.2x while the trivial one did
+          # not move at all, under the SAME emulator (both logs print "running
+          # riscv64 under qemu-riscv64", so the lane's two-name search is not the
+          # variable) and the same code. A code change would slow particular
+          # tests; a uniform factor with an unmoved control is a slower machine.
+          # Two slow runs (15-11 16:27, 16-11 07:47) against one fast one
+          # (15-11 15:56): the lane's speed varies by more than 2x between
+          # runners, and the 600s default sits inside that band.
+          #
+          # ⛔ 30m, and the number is CHOSEN rather than measured: the slowest
+          # reading of the slowest package is 600s+, so this is about three
+          # times it, and a genuine hang still fails inside it rather than at
+          # GitHub's job ceiling. It is a ceiling on PATIENCE, not a performance
+          # budget -- a lane that starts needing 25 minutes is a finding of its
+          # own, and this comment is where to come back to.
+          #
+          # ⚠ WHY ONLY THIS LANE, measured on the last green run rather than
+          # applied everywhere: the whole suite runs here as ONE invocation, so
+          # one clock covers everything. `fuzz (hostile)` is the longest job at
+          # 486s but spends it across many short `go test -fuzz` calls, each
+          # with its own clock; the next single-invocation lane is
+          # `test (windows-latest)` at 289s, which is not near enough to buy a
+          # change here. The others are 245s and below.
+          GOARCH=${{ matrix.goarch }} go test -timeout 30m -exec="$q" ./...
+
+  # Every decoder here reads bytes from other participants. The seed corpus runs
+  # in the ordinary test job; this one spends real time looking for new inputs,
+  # which is how the snapshot validation rules in docs/design.md were found.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pkg: ".",           target: FuzzParseOps }
+          - { pkg: ".",           target: FuzzApply }
+          - { pkg: ".",           target: FuzzLoad }
+          - { pkg: ".",           target: FuzzVersionVector }
+          - { pkg: ".",           target: FuzzLoadList }
+          - { pkg: ".",           target: FuzzUTF16Offsets }
+          - { pkg: ".",           target: FuzzParseListOps }
+          - { pkg: ".",           target: FuzzLoadMap }
+          - { pkg: ".",           target: FuzzParseMapOps }
+          - { pkg: ".",           target: FuzzLoadComposite }
+          - { pkg: ".",           target: FuzzCompositeVersion }
+          - { pkg: ".",           target: FuzzCompositeClocks }
+          - { pkg: ".",           target: FuzzParsePartOps }
+          - { pkg: "./awareness", target: FuzzUpdate }
+          - { pkg: "./structured", target: FuzzDecodeID }
+          - { pkg: "./structured", target: FuzzDecodeCellKey }
+          - { pkg: "./structured", target: FuzzSplitFieldKey }
+          - { pkg: "./structured", target: FuzzDecodeCell }
+          - { pkg: "./structured", target: FuzzDecodeInt }
+          - { pkg: "./structured", target: FuzzDecodeBool }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # What a target found last time, so that 120 seconds a run accumulate
+      # rather than starting over. go test writes the inputs it found
+      # interesting under $GOCACHE/fuzz and reads them back on the next run;
+      # without a cache the lane discards them when the runner goes away.
+      #
+      # Keyed per pkg AND target, because this is a matrix: twenty-one jobs
+      # sharing one key would race to write it and each would restore whatever
+      # another target left. The hostile lane next door is a single job and so
+      # keys without one -- measured on main, it entered with 653 inputs and
+      # left with 664, which is what this lane has been throwing away.
+      - name: Locate the fuzz corpus
+        run: echo "FUZZ_CORPUS=$(go env GOCACHE)/fuzz" >> "$GITHUB_ENV"
+      - name: Restore the corpus for ${{ matrix.pkg }} ${{ matrix.target }}
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.FUZZ_CORPUS }}
+          key: fuzz-corpus-${{ runner.os }}-${{ matrix.pkg }}-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-${{ matrix.pkg }}-${{ matrix.target }}-
+      - name: What the corpus arrived with
+        run: |
+          n=$(find "$FUZZ_CORPUS" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "corpus on entry: ${n:-0} inputs"
+          echo "FUZZ_CORPUS_IN=${n:-0}" >> "$GITHUB_ENV"
+
+      # -parallel 2 rather than one worker per core.
+      #
+      # Fifteen of these run at once on the same runner, each starting as many
+      # fuzzing workers as it sees cores, so the machine is oversubscribed
+      # several times over. When the fuzz deadline arrives while a worker is
+      # still in an input and cannot be reached, the coordinator reports
+      # "context deadline exceeded" and the lane goes red having found nothing:
+      # six million executions, no crasher, no reproducer. It went red that way
+      # on #27, which changed only documentation, which is what says it is the
+      # runner rather than the code.
+      #
+      # -timeout is separate and generous: it bounds a single input, not the
+      # run, and a fuzzer that finds a genuinely slow input should still say so
+      # rather than hang the lane.
+      #
+      # -parallel 2 made it rarer and did not stop it: it went red the same way
+      # again on #34, which also changed only documentation. So the outcome is
+      # told apart from a real one here rather than made less likely. A fuzzer
+      # that finds something writes it to testdata/fuzz and says so; a run with
+      # no failing input, whose only complaint is the coordinator's own
+      # deadline, found nothing and is reported as having found nothing.
+      #
+      # Every other failure is still a failure, including a deadline in a run
+      # that did write an input.
+      - name: Fuzz ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          if go test -run '^$' -fuzz '^${{ matrix.target }}$' \
+              -fuzztime 120s -parallel 2 -timeout 10m ${{ matrix.pkg }} 2>&1 | tee fuzz.log; then
+            exit 0
+          fi
+          if grep -q 'Failing input written to' fuzz.log; then
+            echo "::error::${{ matrix.target }} found a failing input"
+            exit 1
+          fi
+          if grep -q 'context deadline exceeded' fuzz.log; then
+            execs=$(grep -o 'execs: [0-9]*' fuzz.log | tail -1)
+            echo "::warning::${{ matrix.target }}: the fuzz deadline arrived while a worker was still in an input; ${execs:-no execs reported}, no failing input. The loaded runner, not the code."
+            exit 0
+          fi
+          exit 1
+      - name: What the corpus leaves with
+        if: always()
+        run: |
+          n=$(find "$FUZZ_CORPUS" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "corpus on exit: ${n:-0} inputs (entered with $FUZZ_CORPUS_IN)"
+          if [ "${n:-0}" -lt "$FUZZ_CORPUS_IN" ]; then
+            echo "::warning::the corpus shrank; the cache is not carrying what this lane finds"
+          fi
+      - name: Upload any failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failure-${{ matrix.target }}
+          path: testdata/fuzz/
+
+  # The hostile targets, which the matrix above does not name.
+  #
+  # structured/hostile_test.go holds fifteen of this module's thirty-five fuzz
+  # targets, and none of them was fuzzed: they ran their seed corpus and stopped.
+  # That is the file whose whole purpose is bytes nobody should have sent.
+  #
+  # Batched into ONE job rather than added to the matrix, and that is the point of
+  # it. The comment on the matrix above says fifteen parallel fuzzers already
+  # oversubscribe a runner several times over, and that this is what makes the
+  # coordinator report a deadline having found nothing. Fifteen more would make a
+  # known false-red more likely, so these share one slot instead: at 700 000 to a
+  # million executions in ten seconds on a laptop, 30 seconds each is ample, and
+  # the whole batch costs less wall-clock than one lane of the matrix.
+  #
+  # Every target runs even after one fails, because a fuzz lane that stops at the
+  # first finding tells you less than it found.
+  fuzz-hostile:
+    name: fuzz (hostile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # What `go test -fuzz` discovers lives in $GOCACHE/fuzz, and setup-go's
+      # cache does restore -- the logs say "Cache restored successfully" -- but on
+      # an exact key hit actions/cache does not write back, so nothing discovered
+      # here was ever saved. Measured in the logs of a real run: these targets
+      # start from a baseline corpus of 1 to 6 inputs, which is the seeds in
+      # testdata/fuzz and nothing else, every time.
+      #
+      # That matters because 30 seconds is not where these targets finish. On a
+      # cleared cache, four of them found 33-50 interesting inputs in the first
+      # 30 seconds and 56-60 by 120 seconds, and two were still finding new
+      # coverage at the 120-second mark. Each run was therefore stopping in the
+      # steep part of its own discovery curve and then throwing the result away.
+      #
+      # The key carries the run number so every run saves, and restore-keys picks
+      # up the most recent previous one. GitHub evicts least-recently-used, which
+      # is the pruning this wants.
+      # Asked of Go rather than written down: a cache whose path does not exist
+      # restores nothing, saves nothing, and reports success either way.
+      - name: Locate the fuzz corpus
+        run: echo "FUZZ_CORPUS=$(go env GOCACHE)/fuzz" >> "$GITHUB_ENV"
+      - name: Restore the fuzz corpus
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.FUZZ_CORPUS }}
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-
+      # The corpus is counted on the way in and on the way out, because a cache
+      # that restores nothing and a cache that works report the same success.
+      # Two runs of this lane on main with the second number no larger than the
+      # first mean it is not accumulating, whatever the cache step says.
+      - name: What the corpus arrived with
+        run: |
+          n=$(find "$FUZZ_CORPUS" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "corpus on entry: ${n:-0} inputs"
+          echo "FUZZ_CORPUS_IN=${n:-0}" >> "$GITHUB_ENV"
+      # ⛔ A DRAFT, TO BE MEASURED BEFORE IT IS MERGED (go-crdt/crdt#184).
+      #
+      # The loop this replaces drew the line by hand -- a failing input is red,
+      # `context deadline exceeded` is a warning -- and no auditor could read it,
+      # because its -fuzz pattern was a shell variable: `fuzzrun audit` reported
+      # these 15 targets UNCERTAIN. `fuzzrun run` is read by the audit as
+      # covering every target of its --package, and since v0.7.0
+      # (go-fleettools/fuzzrun#17) it draws the same line itself: CRASH when a
+      # failing input was written (checked first), DEADLINE when the output holds
+      # `context deadline exceeded` and none was, FAIL otherwise -- and only FAIL
+      # or CRASH exits 1. An empty package is exit 2, where the loop had its own
+      # "no hostile fuzz targets found" refusal.
+      #
+      # ⚠ What changes, stated rather than discovered:
+      #   - it fuzzes the 21 targets of ./structured, the 6 the matrix above also
+      #     names included, where the loop read only hostile_test.go's 15;
+      #   - two targets run at once (--jobs 2), each with two workers, where the
+      #     loop ran one; --max-load 6 waits before starting one while the
+      #     runner is busier than that, which is what the false reds of #30 and
+      #     #36 came from;
+      #   - no per-target -timeout 5m: a genuinely hung target falls back to go
+      #     test's own 10-minute default, a looser bound than before;
+      #   - a DEADLINE is a line in the log and the summary, not a ::warning::
+      #     annotation in the checks view.
+      # On PATH and called by its bare name, and that is not style: `fuzzrun
+      # audit` recognises a `fuzzrun run` step by the program name followed by
+      # whitespace, so `"$(go env GOPATH)/bin/fuzzrun" run` -- a quote after the
+      # name -- is not read as one, and the 15 targets come out GAP. Measured
+      # on this branch before it was pushed.
+      - name: Install fuzzrun
+        run: |
+          go install github.com/go-fleettools/fuzzrun@v0.7.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Fuzz every target of ./structured
+        run: |
+          fuzzrun run --package structured --time 30s \
+            --parallel 2 --jobs 2 --max-load 6 --logs fuzz-logs 2>&1 | tee fuzz.log
+      - name: What the corpus leaves with
+        if: always()
+        run: |
+          n=$(find "$FUZZ_CORPUS" -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "corpus on exit: ${n:-0} inputs (entered with $FUZZ_CORPUS_IN)"
+          if [ "${n:-0}" -lt "$FUZZ_CORPUS_IN" ]; then
+            echo "::warning::the corpus shrank; the cache is not carrying what this lane finds"
+          fi
+
+      - name: Upload any failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failure-hostile
+          # fuzz-logs/ holds one log per target, which is where a FAIL that is
+          # not a crash says what it was.
+          path: |
+            structured/testdata/fuzz/
+            fuzz-logs/

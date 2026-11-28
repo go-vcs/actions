@@ -1,0 +1,226 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # go-ansible's freshly tagged modules can lag proxy.golang.org's
+  # per-version indexing by several minutes: @latest and @v/list
+  # resolve right away, while the versioned .info endpoint 404s for a
+  # while after. A proxy 404 makes the go command fall through to the
+  # NEXT GOPROXY entry, so naming `direct` after the proxy already
+  # covers that case -- without sending every THIRD-PARTY fetch
+  # straight at its origin, which is what put a golang.org 403
+  # rate-limit on the critical path and turned a qemu lane red.
+  GOPROXY: https://proxy.golang.org,direct
+  # Same-owner modules keep the direct path and skip the transparency
+  # log; go.sum still pins their content hash. Everything else is
+  # checked against that log again -- GOSUMDB: "off" had been
+  # disabling it for EVERY module, which is wider than the note above
+  # ever intended.
+  GOPRIVATE: github.com/go-ansible/*
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - run: go version
+      # gofmt reports, it does not fail, so the check is the OUTPUT being
+      # empty. A drifted file sat on main undetected until a local
+      # `gofmt -l` turned it up while writing an unrelated change: vet,
+      # build and test all pass on badly formatted code, so nothing here
+      # was looking.
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt'd:"; echo "$unformatted"
+            gofmt -d $unformatted
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go build ./...
+      - name: Test
+        run: go test ./...
+
+  # Compilation only, and deliberately not a test run. The test matrix above
+  # is ubuntu + macos, so nothing here ever built for Windows and a single
+  # call that types a socket differently there (syscall.SetsockoptInt takes a
+  # syscall.Handle, not an int fd) broke the build for this package and for
+  # every package importing it, unnoticed.
+  #
+  # It does not run the tests, because most of them shell out to a POSIX
+  # shell and would fail for reasons that say nothing about portability.
+  # Saying "it builds" is what this job can honestly claim.
+  cross:
+    name: cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build ./...
+
+  # The modules that drive a real external binary, driven against the real
+  # binary. iso_create / iso_customize shell out to xorriso and then read the
+  # image back with it; the terraform module runs a real plan/apply cycle.
+  # Those tests skipped on every push, so what was exercised was the argument
+  # assembly and never the tool's answer.
+  #
+  # A job of its own rather than a leg of `test`: the matrix there covers
+  # macOS, where these come from a different package manager, and neither tool
+  # is needed to prove the pure-Go paths that job exists for.
+  external-tools:
+    name: real xorriso + terraform
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - name: xorriso, which writes the image and reads it back
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xorriso
+      # terraform_wrapper: false — the wrapper is a shell script that shadows
+      # the binary, and these tests exec it directly.
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - name: Test, with both real binaries required
+        env:
+          # A skip here would look exactly like a pass.
+          MODULES_REQUIRE_XORRISO: "1"
+          MODULES_REQUIRE_TERRAFORM: "1"
+        run: go test ./...
+
+  # The go-redfish backend of redfish_command/config/info, compared with REAL
+  # ansible-core + community.general on the same mock BMC. community.general
+  # is pinned to the commit go-redfish's PARITY.md names as its oracle.
+  # ANSIBLE_REQUIRE turns a missing ansible into a failure: a skip here would
+  # look exactly like a pass.
+  redfish-interop:
+    name: redfish backend vs real ansible
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      ANSIBLE_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: ansible-core and community.general at the oracle commit
+        run: |
+          pip install ansible-core
+          mkdir -p "$RUNNER_TEMP/collections/ansible_collections/community"
+          git clone -q https://github.com/ansible-collections/community.general "$RUNNER_TEMP/collections/ansible_collections/community/general"
+          git -C "$RUNNER_TEMP/collections/ansible_collections/community/general" checkout -q 33e521d68de99cf9eac0dc42194a24457a0b6aea
+          echo "ANSIBLE_COLLECTIONS_PATH=$RUNNER_TEMP/collections" >> "$GITHUB_ENV"
+      - name: Test
+        run: go test -count=1 -run 'RedfishInfoAgainstRealAnsible|RedfishCommandAgainstRealAnsible|RedfishConfigAgainstRealAnsible|GoRedfish' .
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  arch-native:
+    name: arch ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    label: amd64 }
+          - { os: ubuntu-24.04-arm, label: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      - run: go env GOARCH && CGO_ENABLED=0 go test ./...
+
+  arch-qemu:
+    name: arch ${{ matrix.goarch }} (qemu)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: riscv64, qemu: qemu-riscv64-static }
+          - { goarch: loong64, qemu: qemu-loongarch64-static }
+          - { goarch: ppc64le, qemu: qemu-ppc64le-static }
+          - { goarch: s390x,   qemu: qemu-s390x-static }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.3
+      # ⛔ `qemu-user-static` is a VIRTUAL package on Ubuntu 26.04, which
+      # `ubuntu-latest` became on 2026-10-19, and apt refuses to choose between its
+      # two providers:
+      #
+      #   E: Package 'qemu-user-static' has no installation candidate
+      #
+      # ⚠ Installing a provider is NOT the fix: `qemu-user-binfmt` registers binfmt
+      # handlers, it does not ship the `qemu-<arch>-static` binaries this lane
+      # invokes. `qemu-user` ships the dynamic `qemu-<arch>`, which is all that
+      # `go test -exec` needs, so both are installed and BOTH NAMES are accepted
+      # below. go-tex/engine#645 has the full account.
+      - name: install qemu user-mode emulators
+        timeout-minutes: 10
+        run: sudo apt-get update && sudo apt-get install -y qemu-user qemu-user-binfmt
+      - name: Test under qemu (${{ matrix.goarch }})
+        run: |
+          base="${{ matrix.qemu }}"
+          q=""
+          for cand in "$base" "${base%-static}"; do
+            command -v "$cand" >/dev/null 2>&1 && q="$cand" && break
+          done
+          # ⛔ A missing emulator FAILS this lane. A lane that reports success for
+          # an architecture it never ran is the one outcome this matrix exists to
+          # rule out.
+          if [ -z "$q" ]; then
+            echo "::error::no qemu user emulator for ${{ matrix.goarch }} (looked for $base and ${base%-static})"
+            exit 1
+          fi
+          # Printed on purpose: without it, "ran under emulation" and "skipped" are
+          # indistinguishable from a green tick.
+          echo "running ${{ matrix.goarch }} under $q"
+          CGO_ENABLED=0 GOARCH=${{ matrix.goarch }} go test -exec="$q" ./...

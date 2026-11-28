@@ -163,3 +163,15 @@ fmt.Print(pl) // one deterministic line per job instance
 Where GitHub documents no order, ours is: an object-valued matrix expression
 has its axes sorted by name; keys an `include` entry adds to a new combination
 are sorted. Fuzz targets `FuzzGlob` and `FuzzBuild`.
+
+## `conformance`: against act
+
+`conformance/` is a nested module (so `act` and its dependencies never reach a
+user of the library) that evaluates 138 expressions and parses 400 real
+workflow files from our organisations with both `github.com/nektos/act`
+v0.2.99 and this library. Jobs, events, `needs` and matrix sizes must agree;
+every other difference is listed in `knownExpr` with its reason (seven today:
+act's `.*` on objects, status functions without a job context, `null != null`,
+comparisons of objects and arrays) and a listed difference that disappears
+fails the test. `COLLECT_ROOT=<dir of clones> go test -run TestCollectCorpus`
+renews the corpus. Run it with `cd conformance && go test ./...`.

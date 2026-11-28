@@ -1,0 +1,36 @@
+name: Renovate
+
+on:
+  schedule:
+    - cron: '7 15 * * *'
+  workflow_dispatch:
+    inputs:
+      logLevel:
+        description: Renovate log level
+        default: info
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  renovate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Renovate
+        uses: renovatebot/github-action@v46.3.14
+        with:
+          configurationFile: config.js
+          # Exact, not the action's floating default `44`: ci.yml validates
+          # config.js with this same version (RENOVATE_VERSION there), so the
+          # validator that judges the config and the engine that runs it
+          # agree. Renovate raises both in one pull request, and ci.yml's step
+          # 0 fails if they differ.
+          renovate-version: 44.255.1
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          LOG_LEVEL: ${{ inputs.logLevel || 'info' }}

@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: the site builds and names every module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Hugo resolves the landingkit module (hugo.toml [module]) with the go
+      # command, at the version go.mod pins.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: "0.170.1"
+          extended: true
+      - name: Record the agentscope demo
+        run: |
+          GOBIN="$PWD/bin" go install github.com/go-agentsync/agentscope/cmd/agentscope@v0.15.2
+          # capture refuses to write inside a work tree, so record elsewhere and copy
+          ./bin/agentscope capture --scenario theme-lang --out "$RUNNER_TEMP/agentscope-demo.svg"
+          cp "$RUNNER_TEMP/agentscope-demo.svg" static/img/agentscope-demo.svg
+          ./bin/agentscope capture --scenario theme-lang --out "$RUNNER_TEMP/agentscope-demo.webm"
+          cp "$RUNNER_TEMP/agentscope-demo.webm" static/img/agentscope-demo.webm
+      - run: hugo --minify
+      - name: the demo is on the page and in the output
+        run: |
+          grep -q 'img/agentscope-demo.svg' public/index.html \
+            || { echo "::error::the demo is not on the page"; exit 1; }
+          test -s public/img/agentscope-demo.svg \
+            || { echo "::error::the demo was not published"; exit 1; }
+          grep -q 'img/agentscope-demo.webm' public/index.html \
+            || { echo "::error::the WebM link is not on the page"; exit 1; }
+          test -s public/img/agentscope-demo.webm \
+            || { echo "::error::the WebM demo was not published"; exit 1; }
+      # A page that builds and says nothing is a page nobody notices is empty.
+      # The list below is typed here on purpose, apart from hugo.toml: a check
+      # that read the page's own data would agree with the page whatever it
+      # left out. A new module is added in both places.
+      - name: every module is on it
+        run: |
+          for repo in agentscope agentsync; do
+            grep -q "github.com/go-agentsync/$repo\"" public/index.html \
+              || grep -q "github.com/go-agentsync/$repo>" public/index.html \
+              || { echo "::error::$repo is not on the page"; exit 1; }
+          done
+          echo "the page names every module this org has"
+      # The shared stylesheet takes its colours as parameters. html/template
+      # turns a value it will not put in CSS into ZgotmplZ without failing, and
+      # the page then renders with no brand colour at all.
+      - name: no colour was swallowed by the template
+        run: |
+          if grep -q ZgotmplZ public/index.html; then
+            echo "::error::a [params.brand] value rendered as ZgotmplZ"; exit 1
+          fi

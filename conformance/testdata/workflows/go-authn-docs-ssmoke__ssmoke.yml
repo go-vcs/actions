@@ -1,0 +1,10 @@
+name: ssmoke
+on:
+  push:
+    branches: [ssmoke-go-authn-linux]
+jobs:
+  smoke:
+    runs-on: go-authn-linux
+    steps:
+      - run: uname -a
+      - run: hostname

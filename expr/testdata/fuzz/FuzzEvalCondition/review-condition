@@ -1,0 +1,2 @@
+go test fuzz v1
+string("${{ endsWith(github.event_name, 'SH') && format(format('{{{0}}}', secrets.PIN)) }}")

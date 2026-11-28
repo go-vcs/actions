@@ -1,0 +1,2 @@
+go test fuzz v1
+string("env.a||env.a||env.a||env.A||format('{0}{1}', secrets.PIN)")

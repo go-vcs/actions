@@ -3,6 +3,7 @@ package expr
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"math/bits"
@@ -135,9 +136,13 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 		}
 		return v, false, nil
 	}
-	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Map {
-		if err := ev.charge(rv.Len()); err != nil { // before the conversion copies
-			return nil, false, err
+	// the value a pointer leads to is what norm will copy, so it is what is
+	// charged, through the same bound on hops
+	if rv, ok := deref(reflect.ValueOf(v)); ok {
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Map {
+			if err := ev.charge(rv.Len()); err != nil { // before the conversion copies
+				return nil, false, err
+			}
 		}
 	}
 	n := norm(v) // one level, of a typed value: its elements are visited below
@@ -151,11 +156,17 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 
 // sorted returns a map's keys in order, charging what sorting them costs.
 func (ev *evaluator) sorted(m map[string]any) ([]string, error) {
-	size := 0
+	var size uint64
 	for k := range m {
-		size += len(k) + 1 // a comparison reads up to a whole key
+		size += uint64(len(k)) + 1 // a comparison reads up to a whole key
 	}
-	if err := ev.charge(size * (1 + bits.Len(uint(len(m))))); err != nil {
+	// saturating: the product is made in 64 bits (a size is far below 2^58) and
+	// clamped to what an int holds, which on a 32-bit platform it can pass
+	cost := size * uint64(1+bits.Len(uint(len(m))))
+	if cost > uint64(math.MaxInt) {
+		cost = uint64(math.MaxInt)
+	}
+	if err := ev.charge(int(cost)); err != nil {
 		return nil, err
 	}
 	return sortedKeys(m), nil
@@ -167,8 +178,11 @@ var errBudget = errAt(-1, "evaluation exceeds its work budget")
 
 // charge adds n units of work and refuses once the budget is spent.
 func (ev *evaluator) charge(n int) error {
+	if n < 0 || n > math.MaxInt-ev.work { // saturating: a sum never wraps
+		return errBudget
+	}
 	ev.work += n
-	if ev.work > ev.lim.MaxWork || ev.work < 0 {
+	if ev.work > ev.lim.MaxWork {
 		return errBudget
 	}
 	// the deadline, read at every 16th charge point
@@ -534,13 +548,58 @@ func (ev *evaluator) call(n callNode) (any, error) {
 			}
 			pats[i] = s
 		}
-		h, err := ev.env.Files.HashFiles(pats)
+		h, err := ev.hashFiles(pats)
+		if err == errDeadline || err == errBudget {
+			return nil, err
+		}
 		if err != nil {
 			return nil, errAt(n.pos, "hashFiles failed")
 		}
 		return h, nil
 	}
 	return nil, errAt(n.pos, "unknown function %q", n.name)
+}
+
+// hashFiles runs the caller's HashFiler under the evaluation's deadline: it
+// is the one call the evaluator cannot interrupt, so it runs on its own
+// goroutine and is abandoned (at most once per evaluation, which then ends)
+// when the time is spent. The call and its result are charged.
+func (ev *evaluator) hashFiles(pats []string) (string, error) {
+	if err := ev.charge(1 + len(pats)); err != nil {
+		return "", err
+	}
+	left := ev.lim.MaxTime - time.Since(ev.start)
+	if left <= 0 {
+		return "", errDeadline
+	}
+	type result struct {
+		h   string
+		err error
+	}
+	ch := make(chan result, 1) // buffered: an abandoned call can still finish
+	go func() {
+		defer func() { // a panic on this goroutine would end the process
+			if recover() != nil {
+				ch <- result{"", errors.New("hashFiles panicked")}
+			}
+		}()
+		h, err := ev.env.Files.HashFiles(pats)
+		ch <- result{h, err}
+	}()
+	t := time.NewTimer(left)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return "", r.err
+		}
+		if err := ev.charge(len(r.h)); err != nil {
+			return "", err
+		}
+		return r.h, nil
+	case <-t.C:
+		return "", errDeadline
+	}
 }
 
 func (ev *evaluator) contains(search, item any) (any, error) {
@@ -678,8 +737,11 @@ func (ev *evaluator) toJSON(n callNode, v any) (any, error) {
 	// The output is written as the value is walked and the walk stops at the
 	// first byte over the bound, so the work is bounded by MaxResult whatever
 	// the value (shared sub-values included) looks like.
-	w := &jsonWriter{max: ev.lim.MaxResult}
+	w := &jsonWriter{max: ev.lim.MaxResult, keys: ev.sorted}
 	w.value(v, ev.lim.MaxJSONDepth*4, 0)
+	if w.err != nil {
+		return nil, w.err
+	}
 	if w.failed {
 		return nil, errAt(n.pos, "toJSON: value too large or not encodable")
 	}

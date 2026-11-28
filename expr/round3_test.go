@@ -2,6 +2,7 @@ package expr
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ func within(t *testing.T, name, src string, env *Env, bound time.Duration, alloc
 		before := totalAlloc()
 		start := time.Now()
 		_, err = Evaluate(src, env)
-		if err == nil || !(strings.Contains(err.Error(), "work budget") || strings.Contains(err.Error(), "time limit")) {
+		if err == nil || !strings.Contains(err.Error(), "work budget") {
 			t.Errorf("%s: not refused: %v", name, err)
 		}
 		if d := time.Since(start); d > bound {
@@ -41,7 +42,7 @@ func wideKeys(n, size int) map[string]any {
 func TestRound3ScanIsChargedPerByte(t *testing.T) {
 	keys := wideKeys(6000, 4096) // 24 MiB of key bytes, over the 16 MiB budget
 	name := strings.Repeat("A", 4096-8) + "zzzzzzzz"
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"k": keys}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"k": keys}}}
 	within(t, "scan", "github.k."+name, env, 3*time.Second, 200)
 	if _, err := Evaluate("github.k.nope", env); err != nil {
 		t.Errorf("a short name over the same keys: %v", err)
@@ -54,26 +55,26 @@ func TestRound3LookupHashIsCharged(t *testing.T) {
 	for i := range objs {
 		objs[i] = map[string]any{"x": 1.0}
 	}
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"a": objs, "s": strings.Repeat("q", 1<<20)}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"a": objs, "s": strings.Repeat("q", 1<<20)}}}
 	within(t, "hash", "github.a.*[github.s]", env, 3*time.Second, 200)
 }
 
 // Sorting compares keys: 64 KiB keys are charged by their bytes.
 func TestRound3SortIsChargedPerByte(t *testing.T) {
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"m": wideKeys(300, 64<<10)}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"m": wideKeys(300, 64<<10)}}}
 	within(t, "sort", "github.m.*", env, 3*time.Second, 200)
 }
 
 // format refuses before it copies a literal of a size the bound forbids.
 func TestRound3FormatRefusesBeforeCopying(t *testing.T) {
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"s": strings.Repeat("x", 64<<20)}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"s": strings.Repeat("x", 64<<20)}}}
 	within(t, "format", "format(github.s)", env, 3*time.Second, 8)
 }
 
 // A typed context value is charged before it is converted.
 func TestRound3NormChargesBeforeAllocating(t *testing.T) {
 	big := make([]int32, 20<<20)
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"l": big}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"l": big}}}
 	within(t, "norm", "github.l", env, 3*time.Second, 100)
 }
 
@@ -103,7 +104,7 @@ func TestRound3PointerCycle(t *testing.T) {
 // fromJSON charges the bytes before it decodes them.
 func TestRound3FromJSONChargesBeforeDecoding(t *testing.T) {
 	s := "[" + strings.Repeat("1,", 30000) + "1]"
-	env := &Env{Limits: Limits{MaxWork: 100}, Contexts: map[string]any{"github": map[string]any{"s": s}}}
+	env := &Env{Limits: Limits{MaxWork: 100, MaxTime: time.Hour}, Contexts: map[string]any{"github": map[string]any{"s": s}}}
 	within(t, "fromJSON", "fromJSON(github.s)", env, 3*time.Second, 1)
 }
 
@@ -113,7 +114,7 @@ func TestRound3Deadline(t *testing.T) {
 	keys := wideKeys(4000, 1000)
 	name := strings.Repeat("A", 1000-8) + "zzzzzzzz"
 	env := &Env{
-		Limits:   Limits{MaxWork: 1 << 40, MaxTime: 5 * time.Millisecond},
+		Limits:   Limits{MaxWork: math.MaxInt, MaxTime: 5 * time.Millisecond},
 		Contexts: map[string]any{"github": map[string]any{"k": keys}},
 	}
 	src := strings.Repeat("github.k."+name+" || ", 15) + "1"

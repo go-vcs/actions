@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// noDeadline raises MaxTime out of reach, so that what refuses an evaluation
+// in the tests below is the work budget alone: a charge that went missing must
+// not be hidden by the wall-clock deadline behind it.
+var noDeadline = Limits{MaxTime: time.Hour}
+
 // refused evaluates src under a memory limit and asserts the work budget
 // stops it, quickly and without allocating far past the budget.
 func refused(t *testing.T, name string, run func() error) {
@@ -15,7 +20,7 @@ func refused(t *testing.T, name string, run func() error) {
 		before := totalAlloc()
 		start := time.Now()
 		err := run()
-		if err == nil || !(strings.Contains(err.Error(), "work budget") || strings.Contains(err.Error(), "time limit")) {
+		if err == nil || !strings.Contains(err.Error(), "work budget") {
 			t.Errorf("%s: not refused: %v", name, err)
 		}
 		// total allocation (garbage included) is at most a few dozen bytes
@@ -42,13 +47,13 @@ func gridCtx(n int) map[string]any {
 }
 
 func TestBypassFlattenIsCharged(t *testing.T) {
-	env := &Env{Contexts: gridCtx(1000)}
+	env := &Env{Limits: noDeadline, Contexts: gridCtx(1000)}
 	src := strings.Repeat("!github.grid.*.*||", 300) + "1"
 	refused(t, "flatten", func() error { _, err := Evaluate(src, env); return err })
 }
 
 func TestBypassTemplateSharesOneBudget(t *testing.T) {
-	env := &Env{Contexts: gridCtx(1000)}
+	env := &Env{Limits: noDeadline, Contexts: gridCtx(1000)}
 	tm, err := ParseTemplate(strings.Repeat("${{ !github.grid.*.* }}", 200), Limits{})
 	if err != nil {
 		t.Fatal(err)
@@ -61,14 +66,14 @@ func TestBypassStarSortIsCharged(t *testing.T) {
 	for i := 0; i < 200000; i++ {
 		m["k"+strconv.Itoa(i)] = 1.0
 	}
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"m": m}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"m": m}}}
 	src := strings.Repeat("!github.m.*||", 400) + "1"
 	refused(t, "star sort", func() error { _, err := Evaluate(src, env); return err })
 }
 
 func TestBypassStringComparisonsAreCharged(t *testing.T) {
 	s := strings.Repeat("É", 4<<20)
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"s": s, "t": s + "x"}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"s": s, "t": s + "x"}}}
 	for name, src := range map[string]string{
 		"contains":   strings.Repeat("contains(github.s, github.t)||", 200) + "1",
 		"startsWith": strings.Repeat("startsWith(github.s, github.t)||", 200) + "1",
@@ -97,14 +102,14 @@ func TestBypassTypedContextsAreCopiedOnce(t *testing.T) {
 
 func TestBypassFromJSONIsCharged(t *testing.T) {
 	j := "[" + strings.Repeat("1,", 9000) + "1]" // under the decoder's 10000 values
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"j": j}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"j": j}}}
 	src := strings.Repeat("!fromJSON(github.j)||", 700) + "1"
 	refused(t, "fromJSON", func() error { _, err := Evaluate(src, env); return err })
 }
 
 func TestBypassContainsIterationIsCharged(t *testing.T) {
 	arr := make([]any, 1<<20)
-	env := &Env{Contexts: map[string]any{"github": map[string]any{"a": arr}}}
+	env := &Env{Limits: noDeadline, Contexts: map[string]any{"github": map[string]any{"a": arr}}}
 	src := strings.Repeat("contains(github.a, 'x')||", 100) + "1"
 	refused(t, "contains array", func() error { _, err := Evaluate(src, env); return err })
 }

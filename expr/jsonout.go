@@ -17,6 +17,11 @@ type jsonWriter struct {
 	max    int
 	failed bool
 	visits int // calls of value, for the test that the walk stops
+
+	// keys returns a map's keys in order; the evaluator's charges what the
+	// sort costs BEFORE it sorts. A refusal is kept in err and stops the walk.
+	keys func(map[string]any) ([]string, error)
+	err  error
 }
 
 func (w *jsonWriter) put(s string) {
@@ -116,8 +121,18 @@ func (w *jsonWriter) value(v any, depth, level int) {
 			w.put("{}")
 			return
 		}
+		ks := []string(nil)
+		if w.keys != nil {
+			var err error
+			if ks, err = w.keys(x); err != nil {
+				w.err, w.failed = err, true
+				return
+			}
+		} else {
+			ks = sortedKeys(x)
+		}
 		w.put("{")
-		for i, k := range sortedKeys(x) {
+		for i, k := range ks {
 			if i > 0 {
 				w.put(",")
 			}

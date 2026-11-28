@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -101,8 +100,8 @@ func Parse(data []byte, lim Limits) (*Workflow, error) {
 	if err := dec.Decode(&second); !errors.Is(err, io.EOF) {
 		return nil, errAt(nil, "more than one YAML document")
 	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
-		return nil, errAt(&doc, "not a YAML document")
+	if len(doc.Content) != 1 {
+		return nil, errAt(nil, "empty document")
 	}
 	p := &parser{lim: lim}
 	return p.workflow(doc.Content[0])
@@ -264,9 +263,6 @@ func (p *parser) scalar(n *yaml.Node, depth int, what string) (string, error) {
 
 // template checks the ${{ }} syntax of a string, without evaluating it.
 func (p *parser) template(at *yaml.Node, s string) error {
-	if !strings.Contains(s, "${{") {
-		return nil
-	}
 	if _, err := expr.ParseTemplate(s, p.lim.Expr); err != nil {
 		return errAt(at, "%v", err)
 	}
@@ -1140,10 +1136,7 @@ func (p *parser) toAny(n *yaml.Node, depth int) (any, error) {
 				}
 				return n.Value, p.template(n, n.Value)
 			}
-			if math.IsInf(f, 0) {
-				return n.Value, nil
-			}
-			return f, nil
+			return f, nil // an overflow is an error above, never an infinity
 		}
 		return n.Value, p.template(n, n.Value)
 	case yaml.SequenceNode:

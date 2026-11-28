@@ -77,9 +77,12 @@ with both or neither of `uses` and `run`, an unknown or self `needs`, and
 Anchors, aliases and `<<` merge keys are supported.
 
 Bounds (overridable, none removable; each has a test that proves the refusal
-and one that accepts the value just under it): 1 MiB of input, YAML depth 64,
+and one that accepts the value just under it): 256 KiB of input (the YAML
+decoder allocates up to about 250 times what it reads), YAML depth 64,
 100000 nodes counted after alias expansion (a billion-laughs document of under
-4 KiB is refused), 256 KiB per scalar, 256 jobs, 1000 steps per job, 32 matrix
+4 KiB is refused), 2 MiB of scalar bytes counted after alias expansion (an
+aliased scalar is charged at every alias), 256 KiB per scalar, finite numbers
+only (`.nan` and `.inf` are refused), 256 jobs, 1000 steps per job, 32 matrix
 axes, 1000 values per axis. Errors carry a line and never a scalar value.
 `Credentials.Password` of a container is redacted by `String`, `GoString`,
 JSON and text marshalling, so a dump of a parsed workflow cannot print it

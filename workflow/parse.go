@@ -17,21 +17,22 @@ import (
 
 // Limits bounds what a workflow may cost. Zero fields take the defaults.
 type Limits struct {
-	MaxBytes      int // size of the YAML text (default 1 MiB)
-	MaxDepth      int // nesting of the YAML tree, aliases included (default 64)
-	MaxNodes      int // YAML nodes visited, aliases EXPANDED (default 100000): the billion-laughs bound
-	MaxScalar     int // bytes of one scalar (default 256 KiB)
-	MaxJobs       int // jobs per workflow (default 256, GitHub's)
-	MaxSteps      int // steps per job (default 1000)
-	MaxMatrixAxes int // axes per matrix (default 32)
-	MaxAxisValues int // values per axis, include or exclude entries (default 1000)
-	Expr          expr.Limits
+	MaxBytes         int // size of the YAML text (default 256 KiB: the YAML decoder allocates up to ~250 times it)
+	MaxExpandedBytes int // bytes of scalars visited, aliases EXPANDED (default 2 MiB)
+	MaxDepth         int // nesting of the YAML tree, aliases included (default 64)
+	MaxNodes         int // YAML nodes visited, aliases EXPANDED (default 100000): the billion-laughs bound
+	MaxScalar        int // bytes of one scalar (default 256 KiB)
+	MaxJobs          int // jobs per workflow (default 256, GitHub's)
+	MaxSteps         int // steps per job (default 1000)
+	MaxMatrixAxes    int // axes per matrix (default 32)
+	MaxAxisValues    int // values per axis, include or exclude entries (default 1000)
+	Expr             expr.Limits
 }
 
 // DefaultLimits are applied to zero fields.
 func DefaultLimits() Limits {
 	return Limits{
-		MaxBytes: 1 << 20, MaxDepth: 64, MaxNodes: 100000, MaxScalar: 256 << 10,
+		MaxBytes: 256 << 10, MaxExpandedBytes: 2 << 20, MaxDepth: 64, MaxNodes: 100000, MaxScalar: 256 << 10,
 		MaxJobs: 256, MaxSteps: 1000, MaxMatrixAxes: 32, MaxAxisValues: 1000,
 	}
 }
@@ -44,6 +45,7 @@ func (l Limits) withDefaults() Limits {
 		}
 	}
 	set(&l.MaxBytes, d.MaxBytes)
+	set(&l.MaxExpandedBytes, d.MaxExpandedBytes)
 	set(&l.MaxDepth, d.MaxDepth)
 	set(&l.MaxNodes, d.MaxNodes)
 	set(&l.MaxScalar, d.MaxScalar)
@@ -71,6 +73,7 @@ func (e *Error) Error() string {
 type parser struct {
 	lim     Limits
 	visited int
+	bytes   int // scalar bytes visited, aliases EXPANDED
 }
 
 func errAt(n *yaml.Node, f string, a ...any) error {
@@ -108,12 +111,17 @@ func Parse(data []byte, lim Limits) (*Workflow, error) {
 	return p.workflow(root)
 }
 
+const maxYAMLErr = 120
+
 var yamlLine = regexp.MustCompile(`^yaml: (?:line (\d+): )?`)
 
 // yamlErr rewraps a yaml.v3 error; its text is library-generated and holds no
 // document values beyond what the YAML syntax error names.
 func yamlErr(err error) error {
 	msg := err.Error()
+	if len(msg) > maxYAMLErr { // an unknown anchor echoes its own name
+		msg = msg[:maxYAMLErr] + "..."
+	}
 	e := &Error{Msg: "invalid YAML: " + yamlLine.ReplaceAllString(msg, "")}
 	if m := yamlLine.FindStringSubmatch(msg); m != nil && m[1] != "" {
 		e.Line, _ = strconv.Atoi(m[1])
@@ -141,8 +149,16 @@ func (p *parser) visit(n *yaml.Node, depth int) (*yaml.Node, error) {
 	if depth > p.lim.MaxDepth {
 		return nil, errAt(n, "nested deeper than %d", p.lim.MaxDepth)
 	}
-	if n.Kind == yaml.ScalarNode && len(n.Value) > p.lim.MaxScalar {
-		return nil, errAt(n, "scalar larger than %d bytes", p.lim.MaxScalar)
+	if n.Kind == yaml.ScalarNode {
+		if len(n.Value) > p.lim.MaxScalar {
+			return nil, errAt(n, "scalar larger than %d bytes", p.lim.MaxScalar)
+		}
+		// every visit of a scalar is charged, an alias's again: the bytes the
+		// document EXPANDS to are bounded, not only its nodes
+		p.bytes += len(n.Value)
+		if p.bytes > p.lim.MaxExpandedBytes {
+			return nil, errAt(n, "more than %d bytes of scalars after alias expansion", p.lim.MaxExpandedBytes)
+		}
 	}
 	return n, nil
 }
@@ -1130,6 +1146,10 @@ func (p *parser) toAny(n *yaml.Node, depth int) (any, error) {
 		case "!!bool":
 			return n.Value == "true", nil
 		case "!!int", "!!float":
+			switch strings.ToLower(strings.TrimLeft(n.Value, "+-")) { // YAML's .nan and .inf
+			case ".nan", ".inf":
+				return nil, errAt(n, "a number must be finite")
+			}
 			f, err := strconv.ParseFloat(strings.ReplaceAll(n.Value, "_", ""), 64)
 			if err != nil {
 				if i, err2 := strconv.ParseInt(n.Value, 0, 64); err2 == nil {

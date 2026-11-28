@@ -55,9 +55,17 @@ type runner func(name string) (ns, allocs float64, err error)
 // plan is the order of one round: A B B A, then the A/A pair.
 func plan() []string { return []string{"A", "B", "B", "A", "A1", "A2"} }
 
+// loadavgPath and command are what run reads and starts; the tests replace
+// them (taskset and /proc exist on the measuring host only).
+var loadavgPath = "/proc/loadavg"
+
+var command = func(cpu, bin string, args ...string) *exec.Cmd {
+	return exec.Command("taskset", append([]string{"-c", cpu, bin}, args...)...)
+}
+
 func run(bin, cpu string, maxLoad float64) runner {
 	return func(name string) (float64, float64, error) {
-		b, err := os.ReadFile("/proc/loadavg")
+		b, err := os.ReadFile(loadavgPath)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -68,7 +76,7 @@ func run(bin, cpu string, maxLoad float64) runner {
 		if l > maxLoad {
 			return 0, 0, fmt.Errorf("load %.2f above %.2f, round skipped", l, maxLoad)
 		}
-		cmd := exec.Command("taskset", "-c", cpu, bin, "-test.run", "^$", "-test.bench", "^"+name+"$", "-test.benchmem", "-test.benchtime", "1s")
+		cmd := command(cpu, bin, "-test.run", "^$", "-test.bench", "^"+name+"$", "-test.benchmem", "-test.benchtime", "1s")
 		cmd.Stdin = nil
 		out, err := cmd.CombinedOutput()
 		if err != nil {

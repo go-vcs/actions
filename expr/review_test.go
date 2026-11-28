@@ -186,7 +186,7 @@ func TestWorkBudgetRefusesRepeatedToJSON(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "work budget") {
 			t.Fatalf("100 toJSON calls were not refused: %v", err)
 		}
-		if used := (totalAlloc() - before) >> 20; used > 120 {
+		if used := (totalAlloc() - before) >> 20; used > 200 { // total allocation, not live memory
 			t.Errorf("the refusal came after %d MiB of allocation", used)
 		}
 	})

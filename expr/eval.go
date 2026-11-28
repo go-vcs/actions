@@ -522,9 +522,6 @@ func (ev *evaluator) join(n callNode, args []any) (any, error) {
 	if !ok {
 		return ToString(args[0]), nil
 	}
-	if err := ev.charge(len(arr)); err != nil {
-		return nil, err
-	}
 	var sb strings.Builder
 	for i, e := range arr {
 		if i > 0 {
@@ -546,158 +543,14 @@ func (ev *evaluator) toJSON(n callNode, v any) (any, error) {
 	// first byte over the bound, so the work is bounded by MaxResult whatever
 	// the value (shared sub-values included) looks like.
 	w := &jsonWriter{max: ev.lim.MaxResult}
-	if err := w.value(v, ev.lim.MaxJSONDepth*4, 0); err != nil {
+	w.value(v, ev.lim.MaxJSONDepth*4, 0)
+	if w.failed {
 		return nil, errAt(n.pos, "toJSON: value too large or not encodable")
 	}
 	if err := ev.charge(w.buf.Len()); err != nil {
 		return nil, err
 	}
 	return w.buf.String(), nil
-}
-
-// jsonWriter writes the two-space indented form of encoding/json (keys
-// sorted, no HTML escaping), refusing as soon as max bytes are passed.
-type jsonWriter struct {
-	buf bytes.Buffer
-	max int
-}
-
-var errJSONTooBig = io.ErrShortWrite
-
-func (w *jsonWriter) put(s string) error {
-	if w.buf.Len()+len(s) > w.max {
-		return errJSONTooBig
-	}
-	w.buf.WriteString(s)
-	return nil
-}
-
-func (w *jsonWriter) nl(level int) error {
-	if w.buf.Len()+1+2*level > w.max {
-		return errJSONTooBig
-	}
-	w.buf.WriteByte('\n')
-	for i := 0; i < level; i++ {
-		w.buf.WriteString("  ")
-	}
-	return nil
-}
-
-// plainJSONString is true when encoding/json would write s between quotes
-// unchanged: printable ASCII without a quote or a backslash.
-func plainJSONString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
-			return false
-		}
-	}
-	return true
-}
-
-// scalar encodes one string or number with encoding/json's own rules.
-func (w *jsonWriter) scalar(v any) error {
-	switch x := v.(type) {
-	case string:
-		if w.buf.Len()+len(x)+2 > w.max {
-			return errJSONTooBig // refuse before any escaping copy is made
-		}
-		if plainJSONString(x) {
-			w.buf.WriteByte('"')
-			w.buf.WriteString(x)
-			w.buf.WriteByte('"')
-			return nil
-		}
-	case float64:
-		if x == math.Trunc(x) && math.Abs(x) < 1e15 && !(x == 0 && math.Signbit(x)) {
-			return w.put(strconv.FormatInt(int64(x), 10))
-		}
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return err
-	}
-	return w.put(strings.TrimSuffix(b.String(), "\n"))
-}
-
-// value writes v; nesting deeper than depth is written as null, NaN and the
-// infinities too (neither is JSON).
-func (w *jsonWriter) value(v any, depth, level int) error {
-	if depth < 0 {
-		return w.put("null")
-	}
-	switch x := norm(v).(type) {
-	case nil:
-		return w.put("null")
-	case bool:
-		if x {
-			return w.put("true")
-		}
-		return w.put("false")
-	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return w.put("null")
-		}
-		return w.scalar(x)
-	case string:
-		return w.scalar(x)
-	case []any:
-		if len(x) == 0 {
-			return w.put("[]")
-		}
-		if err := w.put("["); err != nil {
-			return err
-		}
-		for i, e := range x {
-			if i > 0 {
-				if err := w.put(","); err != nil {
-					return err
-				}
-			}
-			if err := w.nl(level + 1); err != nil {
-				return err
-			}
-			if err := w.value(e, depth-1, level+1); err != nil {
-				return err
-			}
-		}
-		if err := w.nl(level); err != nil {
-			return err
-		}
-		return w.put("]")
-	case map[string]any:
-		if len(x) == 0 {
-			return w.put("{}")
-		}
-		if err := w.put("{"); err != nil {
-			return err
-		}
-		for i, k := range sortedKeys(x) {
-			if i > 0 {
-				if err := w.put(","); err != nil {
-					return err
-				}
-			}
-			if err := w.nl(level + 1); err != nil {
-				return err
-			}
-			if err := w.scalar(k); err != nil {
-				return err
-			}
-			if err := w.put(": "); err != nil {
-				return err
-			}
-			if err := w.value(x[k], depth-1, level+1); err != nil {
-				return err
-			}
-		}
-		if err := w.nl(level); err != nil {
-			return err
-		}
-		return w.put("}")
-	}
-	return w.put("null")
 }
 
 func (ev *evaluator) fromJSON(n callNode, v any) (any, error) {

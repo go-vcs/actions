@@ -126,6 +126,32 @@ func TestToJSONNumbersAndStrings(t *testing.T) {
 	}
 }
 
+// The walk ends at the first refused write: a value of 2^20 paths costs a few
+// visits, not a million.
+func TestToJSONWalkStopsAtTheBound(t *testing.T) {
+	var v any = "x"
+	for i := 0; i < 20; i++ {
+		v = []any{v, v}
+	}
+	w := &jsonWriter{max: 64}
+	w.value(v, 100, 0)
+	if !w.failed || w.visits > 200 {
+		t.Errorf("failed=%v after %d visits", w.failed, w.visits)
+	}
+}
+
+// A string longer than the bound is refused before it is escaped: no copy of
+// it, let alone a six-times longer one, is made.
+func TestToJSONRefusesBeforeEscaping(t *testing.T) {
+	big := strings.Repeat("\n", 8<<20)
+	w := &jsonWriter{max: 1 << 10}
+	before := totalAlloc()
+	w.str(big)
+	if !w.failed || (totalAlloc()-before)>>20 > 1 {
+		t.Errorf("failed=%v after %d MiB", w.failed, (totalAlloc()-before)>>20)
+	}
+}
+
 func TestSyntaxErrorIsReportedAsParsed(t *testing.T) {
 	_, perr := Parse("1 +", Limits{})
 	_, err := Evaluate("1 +", nil)

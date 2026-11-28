@@ -39,7 +39,14 @@ nektos/act's `pkg/exprparser`.
 Bounds (all overridable, none removable; each has a test proving the refusal):
 expression length 21000 bytes, AST depth 100 (also bounds parser and evaluator
 recursion), results 1 MiB, `fromJSON` input 64 KiB / depth 32 / 10000 values,
-template 256 KiB / 256 expressions. Errors name positions and source tokens,
+template 256 KiB / 256 expressions, and a cumulative work budget per evaluation
+(`MaxWork`, 16 MiB of bytes built, nodes visited and keys scanned: a 21000-byte
+expression cannot make 100 calls of a 1 MiB `toJSON`). `toJSON` stops writing at
+the result bound while it walks the value. Case folding is ASCII only and one
+mapping for `==`, `<`, `contains`, `startsWith`, `endsWith` and property names;
+when several keys match a property case-insensitively, the smallest key wins.
+`startsWith`, `endsWith` and `contains` are false for arrays and objects used as
+text. Errors name positions and source tokens,
 never evaluated values: a secret flowing through an expression cannot reach an
 error message (tested). Fuzz targets: `FuzzParse`, `FuzzEvaluate`,
-`FuzzTemplate`, `FuzzDecodeJSON`, seeded from `expr/testdata/seeds.txt`.
+`FuzzTemplate`, `FuzzDecodeJSON`, `FuzzTyped`, `FuzzEvalCondition` (a committed corpus under `expr/testdata/fuzz`, and a short `-fuzz` run of each in CI), seeded from `expr/testdata/seeds.txt`.

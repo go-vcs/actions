@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Limits bounds every resource an expression can consume. A zero field takes
@@ -18,7 +19,10 @@ type Limits struct {
 	MaxJSONNodes  int // values inside fromJSON (default 10000)
 	MaxTemplate   int // bytes of a ${{ }} template string (default 256 KiB)
 	MaxTemplateEx int // expressions in one template string (default 256)
-	MaxWork       int // cumulative work of one evaluation: bytes built, nodes visited, keys scanned (default 16 MiB)
+	MaxWork       int // cumulative work of one evaluation, one unit per byte touched or node visited (default 16 MiB)
+	// MaxTime is the wall-clock deadline of one evaluation (default 2 s), read
+	// at the charge points: a second line of defence behind MaxWork.
+	MaxTime time.Duration
 }
 
 // DefaultLimits are applied to zero fields.
@@ -27,6 +31,7 @@ func DefaultLimits() Limits {
 		MaxLength: 21000, MaxDepth: 100, MaxResult: 1 << 20,
 		MaxJSONBytes: 64 << 10, MaxJSONDepth: 32, MaxJSONNodes: 10000,
 		MaxTemplate: 256 << 10, MaxTemplateEx: 256, MaxWork: 16 << 20,
+		MaxTime: 2 * time.Second,
 	}
 }
 
@@ -58,6 +63,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxWork <= 0 {
 		l.MaxWork = d.MaxWork
+	}
+	if l.MaxTime <= 0 {
+		l.MaxTime = d.MaxTime
 	}
 	return l
 }

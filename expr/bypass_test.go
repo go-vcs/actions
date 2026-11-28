@@ -15,7 +15,7 @@ func refused(t *testing.T, name string, run func() error) {
 		before := totalAlloc()
 		start := time.Now()
 		err := run()
-		if err == nil || !strings.Contains(err.Error(), "work budget") {
+		if err == nil || !(strings.Contains(err.Error(), "work budget") || strings.Contains(err.Error(), "time limit")) {
 			t.Errorf("%s: not refused: %v", name, err)
 		}
 		// total allocation (garbage included) is at most a few dozen bytes

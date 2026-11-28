@@ -49,10 +49,15 @@ func norm(v any) any {
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return nil
+		// a chain of pointers is followed a bounded number of times: p = &p
+		// is a cycle, and null is its answer
+		for hops := 0; rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface; hops++ {
+			if hops >= maxHops || rv.IsNil() {
+				return nil
+			}
+			rv = rv.Elem()
 		}
-		return norm(rv.Elem().Interface())
+		return norm(rv.Interface())
 	case reflect.Bool:
 		return rv.Bool()
 	case reflect.String:
@@ -82,6 +87,9 @@ func norm(v any) any {
 	}
 	return nil
 }
+
+// maxHops bounds the pointers norm follows in a row.
+const maxHops = 32
 
 // filtered is the result of the `.*` object filter; a property access on it
 // maps over the elements.

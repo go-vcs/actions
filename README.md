@@ -40,10 +40,12 @@ Bounds (all overridable, none removable; each has a test proving the refusal):
 expression length 21000 bytes, AST depth 100 (also bounds parser and evaluator
 recursion), results 1 MiB, `fromJSON` input 64 KiB / depth 32 / 10000 values,
 template 256 KiB / 256 expressions, and a cumulative work budget per evaluation
-(`MaxWork`, 16M units, the step bound: every node visited, key scanned or
-sorted, element compared or flattened, and byte copied costs a unit, so
+(`MaxWork`, 16M units, the step bound: a charge is proportional to the bytes
+touched, never to the count of items: every node visited, key byte hashed,
+compared or sorted, element flattened and byte copied costs a unit, so
 iteration that allocates nothing is bounded too; one budget covers a whole
-template). Typed context values are converted once per evaluation, charged per
+template) and a wall-clock deadline (`MaxTime`, 2 s, read at the charge
+points) behind it. A pointer that points at itself in a context reads as null. Typed context values are converted once per evaluation, charged per
 node. `toJSON` stops writing at the result bound while it walks the value.
 Case folding is ASCII only (GitHub folds Unicode, so `'É' == 'é'` is false here)
 and one mapping for `==`, `<`, `contains`, `startsWith`, `endsWith` and property

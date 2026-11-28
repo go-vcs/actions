@@ -6,9 +6,11 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // HashFiler computes hashFiles(patterns...). The library has no file
@@ -133,6 +135,11 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 		}
 		return v, false, nil
 	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Map {
+		if err := ev.charge(rv.Len()); err != nil { // before the conversion copies
+			return nil, false, err
+		}
+	}
 	n := norm(v) // one level, of a typed value: its elements are visited below
 	switch n.(type) {
 	case []any, map[string]any:
@@ -144,7 +151,11 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 
 // sorted returns a map's keys in order, charging what sorting them costs.
 func (ev *evaluator) sorted(m map[string]any) ([]string, error) {
-	if err := ev.charge(len(m) * (1 + bits.Len(uint(len(m))))); err != nil {
+	size := 0
+	for k := range m {
+		size += len(k) + 1 // a comparison reads up to a whole key
+	}
+	if err := ev.charge(size * (1 + bits.Len(uint(len(m))))); err != nil {
 		return nil, err
 	}
 	return sortedKeys(m), nil
@@ -160,8 +171,16 @@ func (ev *evaluator) charge(n int) error {
 	if ev.work > ev.lim.MaxWork || ev.work < 0 {
 		return errBudget
 	}
+	// the deadline, read at every 16th charge point
+	if ev.ticks++; ev.ticks == 1 {
+		ev.start = time.Now()
+	} else if ev.ticks&15 == 0 && time.Since(ev.start) > ev.lim.MaxTime {
+		return errDeadline
+	}
 	return nil
 }
+
+var errDeadline = errAt(-1, "evaluation exceeds its time limit")
 
 // asciiLower folds A-Z only: one ordinal mapping for ==, <, contains,
 // startsWith, endsWith and property names (no Unicode special cases).
@@ -228,6 +247,8 @@ type evaluator struct {
 	env    *Env
 	lim    Limits
 	work   int
+	ticks  int
+	start  time.Time
 	ctx    map[string]any
 	normed map[string]bool
 }
@@ -391,10 +412,7 @@ func compare(op string, l, r any) bool {
 // property reads recv.name: objects case-insensitively, a filtered array maps
 // over its elements, anything else is null.
 func (ev *evaluator) property(recv any, name string) (any, error) {
-	if f, ok := recv.(filtered); ok {
-		if err := ev.charge(len(f)); err != nil {
-			return nil, err
-		}
+	if f, ok := recv.(filtered); ok { // each element is charged by its own lookup
 		out := make(filtered, 0, len(f))
 		for _, e := range f {
 			v, err := ev.property(norm(e), name)
@@ -405,19 +423,27 @@ func (ev *evaluator) property(recv any, name string) (any, error) {
 		}
 		return out, nil
 	}
-	m, _ := norm(recv).(map[string]any) // a nil map reads as empty
+	m, _ := norm(recv).(map[string]any)              // a nil map reads as empty
+	if err := ev.charge(1 + len(name)); err != nil { // hashing the name reads it
+		return nil, err
+	}
 	if v, ok := m[name]; ok {
 		return v, nil
 	}
-	if err := ev.charge(len(m)); err != nil { // the scan below
-		return nil, err
-	}
 	// No exact key: the ASCII case-insensitive matches are ranked by key and
-	// the smallest wins, so the answer never depends on map order.
+	// the smallest wins, so the answer never depends on map order. Each key
+	// costs one unit, and the length of the name when a comparison reads it.
 	var best string
 	var val any
 	found := false
 	for k, v := range m {
+		c := 1
+		if len(k) == len(name) {
+			c += len(name)
+		}
+		if err := ev.charge(c); err != nil {
+			return nil, err
+		}
 		if asciiEqualFold(k, name) && (!found || k < best) {
 			best, val, found = k, v, true
 		}
@@ -563,8 +589,14 @@ func (ev *evaluator) tooBig(n callNode, size int) error {
 func (ev *evaluator) format(n callNode, args []any) (any, error) {
 	f := ToString(args[0])
 	rest := args[1:]
+	if err := ev.charge(len(f)); err != nil { // the scan, before any copy of it
+		return nil, err
+	}
 	var sb strings.Builder
 	for i := 0; i < len(f); i++ {
+		if err := ev.tooBig(n, sb.Len()); err != nil { // the literal text counts, before it is copied further
+			return nil, err
+		}
 		switch c := f[i]; c {
 		case '{':
 			if i+1 < len(f) && f[i+1] == '{' {
@@ -606,7 +638,7 @@ func (ev *evaluator) format(n callNode, args []any) (any, error) {
 	if err := ev.tooBig(n, sb.Len()); err != nil { // the literal text counts too
 		return nil, err
 	}
-	if err := ev.charge(len(f) + sb.Len()); err != nil { // the scan and the result
+	if err := ev.charge(sb.Len()); err != nil { // the result
 		return nil, err
 	}
 	return sb.String(), nil
@@ -662,11 +694,13 @@ func (ev *evaluator) fromJSON(n callNode, v any) (any, error) {
 	if !ok {
 		return nil, errAt(n.pos, "fromJSON takes a string")
 	}
+	if err := ev.charge(len(s)); err != nil { // one unit per byte, before it is read
+		return nil, err
+	}
 	out, err := DecodeJSON([]byte(s), ev.lim) // reads at most the decoder's own bound
 	if err != nil {
 		return nil, errAt(n.pos, "fromJSON: %s", err.Error())
 	}
-	ev.work += len(s)                                                 // one unit per byte read; the check is the first node's, below
 	if _, _, err := ev.deep(out, ev.lim.MaxJSONDepth*4); err != nil { // one unit per decoded node
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"context"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -215,7 +216,7 @@ func TestWorkBudgetRefusesLiveFormatResults(t *testing.T) {
 
 type noFiles struct{}
 
-func (noFiles) HashFiles([]string) (string, error) { return "", nil }
+func (noFiles) HashFiles(context.Context, []string) (string, error) { return "", nil }
 
 func TestToJSONStopsWhileWalking(t *testing.T) {
 	withMemLimit(t, func() {

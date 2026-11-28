@@ -2,6 +2,7 @@ package expr
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,14 +12,26 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // HashFiler computes hashFiles(patterns...). The library has no file
 // system; the caller supplies one (or none, and the call is an error).
+//
+// HashFiles MUST honour ctx: it is cancelled when the evaluation's time is
+// spent, and a call that ignores it keeps running after the evaluation has
+// given up on it. At most maxAbandoned such calls may be in flight at once,
+// process-wide; past that, hashFiles is refused until some return.
 type HashFiler interface {
-	HashFiles(patterns []string) (string, error)
+	HashFiles(ctx context.Context, patterns []string) (string, error)
 }
+
+// maxAbandoned bounds the HashFiles calls still running after their
+// evaluation gave up on them.
+const maxAbandoned = 16
+
+var abandoned atomic.Int32
 
 // Status answers the status-check functions. always() needs no answer.
 type Status interface {
@@ -560,6 +573,10 @@ func (ev *evaluator) call(n callNode) (any, error) {
 	return nil, errAt(n.pos, "unknown function %q", n.name)
 }
 
+// since is the clock hashFiles reads; a test replaces it, because a coarse
+// clock (Windows) can read zero elapsed time after a one-nanosecond limit.
+var since = time.Since
+
 // hashFiles runs the caller's HashFiler under the evaluation's deadline: it
 // is the one call the evaluator cannot interrupt, so it runs on its own
 // goroutine and is abandoned (at most once per evaluation, which then ends)
@@ -568,22 +585,35 @@ func (ev *evaluator) hashFiles(pats []string) (string, error) {
 	if err := ev.charge(1 + len(pats)); err != nil {
 		return "", err
 	}
-	left := ev.lim.MaxTime - time.Since(ev.start)
+	left := ev.lim.MaxTime - since(ev.start)
 	if left <= 0 {
 		return "", errDeadline
+	}
+	if abandoned.Load() >= maxAbandoned {
+		return "", errBudget
 	}
 	type result struct {
 		h   string
 		err error
 	}
+	const running, done, gone = 0, 1, 2 // who owns the count of abandoned calls
+	var state atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	ch := make(chan result, 1) // buffered: an abandoned call can still finish
 	go func() {
+		defer func() {
+			if state.CompareAndSwap(running, done) {
+				return
+			}
+			abandoned.Add(-1) // it was abandoned, and it has now returned
+		}()
 		defer func() { // a panic on this goroutine would end the process
 			if recover() != nil {
 				ch <- result{"", errors.New("hashFiles panicked")}
 			}
 		}()
-		h, err := ev.env.Files.HashFiles(pats)
+		h, err := ev.env.Files.HashFiles(ctx, pats)
 		ch <- result{h, err}
 	}()
 	t := time.NewTimer(left)
@@ -598,6 +628,10 @@ func (ev *evaluator) hashFiles(pats []string) (string, error) {
 		}
 		return r.h, nil
 	case <-t.C:
+		if state.CompareAndSwap(running, gone) {
+			abandoned.Add(1)
+		}
+		cancel()
 		return "", errDeadline
 	}
 }

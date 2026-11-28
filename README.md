@@ -45,7 +45,7 @@ touched, never to the count of items: every node visited, key byte hashed,
 compared or sorted, element flattened and byte copied costs a unit, so
 iteration that allocates nothing is bounded too; one budget covers a whole
 template) and a wall-clock deadline (`MaxTime`, 2 s, read at the charge
-points) behind it. A pointer that points at itself in a context reads as null. `hashFiles` runs under the same deadline (a call that outlives it is abandoned and the evaluation refused), and the budget is tested on a 32-bit `int` in CI. Typed context values are converted once per evaluation, charged per
+points) behind it. A pointer that points at itself in a context reads as null. `hashFiles` runs under the same deadline (a call that outlives it is abandoned and the evaluation refused). A `HashFiler` receives a `context.Context` that is cancelled at the deadline and MUST honour it: a call that ignores it keeps running, and at most 16 such calls may be in flight at once (past that `hashFiles` is refused with the work-budget error until some return), and the budget is tested on a 32-bit `int` in CI. Typed context values are converted once per evaluation, charged per
 node. `toJSON` stops writing at the result bound while it walks the value.
 Case folding is ASCII only (GitHub folds Unicode, so `'É' == 'é'` is false here)
 and one mapping for `==`, `<`, `contains`, `startsWith`, `endsWith` and property

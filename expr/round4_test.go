@@ -1,7 +1,9 @@
 package expr
 
 import (
+	"context"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -71,7 +73,7 @@ func TestRound4SortedCostDoesNotWrap(t *testing.T) {
 
 type callFiles struct{ called chan struct{} }
 
-func (c callFiles) HashFiles([]string) (string, error) {
+func (c callFiles) HashFiles(_ context.Context, _ []string) (string, error) {
 	select {
 	case c.called <- struct{}{}:
 	default:
@@ -109,8 +111,10 @@ func TestRound4HashFilesRefusedBeforeTheCall(t *testing.T) {
 		t.Fatal("no budget lets the call through")
 	}
 	// a spent time is refused the same way
+	defer func(old func(time.Time) time.Duration) { since = old }(since)
+	since = func(time.Time) time.Duration { return time.Hour }
 	f := callFiles{make(chan struct{}, 1)}
-	_, err := Evaluate("hashFiles('a')", &Env{Files: f, Limits: Limits{MaxTime: time.Nanosecond}})
+	_, err := Evaluate("hashFiles('a')", &Env{Files: f, Limits: Limits{MaxTime: time.Second}})
 	if called := f.wasCalled(); err == nil || !strings.Contains(err.Error(), "time limit") || called {
 		t.Errorf("time: %v, called: %v", err, called)
 	}
@@ -127,11 +131,80 @@ func TestRound4JSONWriterKeepsTheSorterRefusal(t *testing.T) {
 
 type slowFiles struct{ release chan struct{} }
 
-func (s slowFiles) HashFiles([]string) (string, error) { <-s.release; return "h", nil }
+func (s slowFiles) HashFiles(context.Context, []string) (string, error) { <-s.release; return "h", nil }
 
 type panicFiles struct{}
 
-func (panicFiles) HashFiles([]string) (string, error) { panic("boom") }
+func (panicFiles) HashFiles(context.Context, []string) (string, error) { panic("boom") }
+
+// ctxFiles honours its context, as a HashFiler must.
+type ctxFiles struct{}
+
+func (ctxFiles) HashFiles(ctx context.Context, _ []string) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// settle waits for the abandoned count to fall to zero.
+func settle(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 500 && abandoned.Load() != 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := abandoned.Load(); n != 0 {
+		t.Fatalf("%d abandoned calls never returned", n)
+	}
+}
+
+// The deadline cancels the context: a cooperative filer leaves nothing behind,
+// however many evaluations time out.
+func TestRound4CooperativeFilerLeavesNoGoroutine(t *testing.T) {
+	settle(t)
+	before := runtime.NumGoroutine()
+	for i := 0; i < 200; i++ {
+		_, err := Evaluate("hashFiles('a')", &Env{Files: ctxFiles{}, Limits: Limits{MaxTime: time.Millisecond}})
+		if err == nil || !strings.Contains(err.Error(), "time limit") {
+			t.Fatalf("evaluation %d: %v", i, err)
+		}
+	}
+	settle(t)
+	var after int
+	for i := 0; i < 500; i++ {
+		if after = runtime.NumGoroutine(); after <= before+2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("goroutines: %d before, %d after 200 timed-out evaluations", before, after)
+}
+
+// A filer that ignores its context can hold at most maxAbandoned calls: the
+// next hashFiles is refused with the budget error, and runs again once they
+// return.
+func TestRound4AbandonedCallsAreBounded(t *testing.T) {
+	settle(t)
+	release := make(chan struct{})
+	env := func() *Env {
+		return &Env{Files: slowFiles{release}, Limits: Limits{MaxTime: 5 * time.Millisecond}}
+	}
+	for i := 0; i < maxAbandoned; i++ {
+		if _, err := Evaluate("hashFiles('a')", env()); err == nil || !strings.Contains(err.Error(), "time limit") {
+			t.Fatalf("evaluation %d: %v", i, err)
+		}
+	}
+	if n := abandoned.Load(); n != maxAbandoned {
+		t.Fatalf("%d abandoned, want %d", n, maxAbandoned)
+	}
+	if _, err := Evaluate("hashFiles('a')", env()); err == nil || !strings.Contains(err.Error(), "work budget") {
+		t.Errorf("past the bound: %v", err)
+	}
+	close(release)
+	settle(t)
+	quick := &Env{Files: slowFiles{release}}
+	if v, err := Evaluate("hashFiles('a')", quick); err != nil || v != "h" {
+		t.Errorf("after the calls returned: %v %v", v, err)
+	}
+}
 
 // hashFiles is the one call the evaluator cannot interrupt: it runs under the
 // deadline.

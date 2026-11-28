@@ -34,7 +34,31 @@ func TestExpandRefusesEvaluationErrors(t *testing.T) {
 			continue
 		}
 		_, err = Build(w, Options{})
-		if err == nil || !strings.Contains(err.Error(), c.want) {
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "must be") {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}
+
+// A template that does not parse is refused with the parser's error, not read
+// as an empty value.
+func TestExpandRefusesTemplateSyntaxErrors(t *testing.T) {
+	const bad = `${{ 1 +`
+	// the workflow parser refuses these first, so the jobs are built by hand
+	for _, c := range []struct {
+		name string
+		job  workflow.Job
+	}{
+		{"max-parallel", workflow.Job{RunsOn: []string{"x"}, Strategy: &workflow.Strategy{MaxParallel: bad}}},
+		{"timeout-minutes", workflow.Job{RunsOn: []string{"x"}, TimeoutMinutes: bad}},
+		{"fail-fast", workflow.Job{RunsOn: []string{"x"}, Strategy: &workflow.Strategy{FailFast: bad}}},
+		{"name", workflow.Job{RunsOn: []string{"x"}, Name: bad}},
+		{"runs-on", workflow.Job{RunsOn: []string{bad}}},
+	} {
+		j := c.job
+		w := &workflow.Workflow{Jobs: map[string]*workflow.Job{"a": &j}, JobOrder: []string{"a"}}
+		_, err := Build(w, Options{})
+		if err == nil || !strings.Contains(err.Error(), "unterminated") {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}

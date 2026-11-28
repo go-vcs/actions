@@ -223,7 +223,7 @@ func Equal(a, b any) bool {
 		case float64:
 			return x == b.(float64)
 		case string:
-			return strings.EqualFold(x, b.(string))
+			return asciiEqualFold(x, b.(string))
 		}
 	}
 	return ToNumber(a) == ToNumber(b)
@@ -236,7 +236,7 @@ func compareOrdered(a, b any) (c int, ok bool) {
 	// Composites are NaN as numbers, hence unordered below.
 	if x, isS := a.(string); isS {
 		if y, isS2 := b.(string); isS2 {
-			return strings.Compare(strings.ToLower(x), strings.ToLower(y)), true
+			return strings.Compare(asciiLower(x), asciiLower(y)), true
 		}
 	}
 	x, y := ToNumber(a), ToNumber(b)

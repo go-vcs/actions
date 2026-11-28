@@ -18,6 +18,7 @@ type Limits struct {
 	MaxJSONNodes  int // values inside fromJSON (default 10000)
 	MaxTemplate   int // bytes of a ${{ }} template string (default 256 KiB)
 	MaxTemplateEx int // expressions in one template string (default 256)
+	MaxWork       int // cumulative work of one evaluation: bytes built, nodes visited, keys scanned (default 16 MiB)
 }
 
 // DefaultLimits are applied to zero fields.
@@ -25,7 +26,7 @@ func DefaultLimits() Limits {
 	return Limits{
 		MaxLength: 21000, MaxDepth: 100, MaxResult: 1 << 20,
 		MaxJSONBytes: 64 << 10, MaxJSONDepth: 32, MaxJSONNodes: 10000,
-		MaxTemplate: 256 << 10, MaxTemplateEx: 256,
+		MaxTemplate: 256 << 10, MaxTemplateEx: 256, MaxWork: 16 << 20,
 	}
 }
 
@@ -54,6 +55,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxTemplateEx <= 0 {
 		l.MaxTemplateEx = d.MaxTemplateEx
+	}
+	if l.MaxWork <= 0 {
+		l.MaxWork = d.MaxWork
 	}
 	return l
 }

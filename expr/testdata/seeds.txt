@@ -1,4 +1,10 @@
 github.event_name == 'push'
+endsWith(github.event_name, 'SH') && endsWith(github, 'x')
+format(format('{{{0}}}', secrets.PIN))
+format('{-0}', 1) || format('{+0}', 1)
+fromJSON('{"Admin":false,"ADMIN":true}').admin
+fromJSON('[[1],[2]]').*.*
+toJSON(github) < 1 || toJSON(github) < 1 || toJSON(env)
 contains(github.event.labels.*.name, 'bug')
 startsWith(github.ref, 'refs/tags/') && !cancelled()
 format('{0}-{1}', matrix.os, matrix.go)

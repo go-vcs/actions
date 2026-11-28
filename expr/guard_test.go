@@ -155,8 +155,9 @@ func TestToJSONSafety(t *testing.T) {
 	if !strings.Contains(v.(string), "null") {
 		t.Error("cut nesting becomes null")
 	}
-	if got := jsonSafe(map[string]any{"a": []any{math.NaN(), 2.0}}, 5); !reflect.DeepEqual(got, map[string]any{"a": []any{nil, 2.0}}) {
-		t.Errorf("%v", got)
+	got, err := Evaluate("toJSON(x)", &Env{Contexts: map[string]any{"x": map[string]any{"a": []any{math.NaN(), 2.0}}}})
+	if err != nil || got != "{\n  \"a\": [\n    null,\n    2\n  ]\n}" {
+		t.Errorf("%q %v", got, err)
 	}
 }
 

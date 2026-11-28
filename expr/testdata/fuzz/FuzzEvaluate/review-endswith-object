@@ -1,0 +1,2 @@
+go test fuzz v1
+string("endsWith(github, 'x') || endsWith(github.event_name, 'SH') || startsWith(github, github)")

@@ -131,7 +131,6 @@ func TestUnorderedComparisons(t *testing.T) {
 func TestPropertyExactKeyWins(t *testing.T) {
 	env := &Env{Contexts: map[string]any{"github": map[string]any{"a": 1.0, "A": 2.0, "b": 3.0}}}
 	for i := 0; i < 200; i++ {
-		env.lookup = nil
 		got, err := Evaluate("github.a", env)
 		if err != nil || got != 1.0 {
 			t.Fatalf("github.a = %v, %v", got, err)

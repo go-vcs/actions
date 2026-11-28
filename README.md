@@ -87,3 +87,38 @@ axes, 1000 values per axis. Errors carry a line and never a scalar value.
 `Credentials.Password` of a container is redacted by `String`, `GoString`,
 JSON and text marshalling, so a dump of a parsed workflow cannot print it
 (tested). Fuzz target `FuzzParse`, seeded from `workflow/testdata/seeds`.
+
+## `plan`: triggers, matrix and job order
+
+`github.com/go-vcs/actions/plan` decides what a parsed workflow does for an
+event and in which order, and runs nothing.
+
+```go
+ok, err := plan.Matches(w, plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed})
+p, err := plan.Build(w, plan.Options{Contexts: ctxs, Mask: []string{token}})
+fmt.Print(p) // one deterministic line per job instance
+```
+
+- `Matches` applies `branches`, `tags`, `*-ignore`, `paths`, activity `types`
+  (with GitHub's defaults for `pull_request`), `schedule` and
+  `workflow_dispatch`; `ResolveInputs` checks dispatch inputs (type, choice,
+  required, default).
+- `Glob` and `Filter` implement the GitHub filter syntax (`*`, `**`, `?`, `+`,
+  `[...]`, `!` negation, last match wins). Matching is a linear dynamic
+  program, not backtracking: a pattern of 500 stars over 4096 bytes answers at
+  once. Pattern 1024 bytes, subject 4096 bytes, 3000 changed files.
+- `Build` expands each matrix (`include`, `exclude`, `fromJSON` for the whole
+  matrix, an axis or the entries), orders jobs by `needs` (cycles are named,
+  ties keep declaration order) and resolves `name`, `runs-on`, `fail-fast`,
+  `max-parallel`, `timeout-minutes`. At most 256 combinations per job (checked
+  before they are built, and again after `include`) and 4096 job instances.
+  A matrix that reads `needs` outputs is returned `Deferred`; call `Expand`
+  again once they are known. `Job.ShouldRun` evaluates `if:` against the
+  results of the needed jobs, with an implied `success()`.
+- Secrets: the `secrets` context is never read, whatever is passed, and every
+  evaluated string has the `Mask` values replaced by `***`. Errors name inputs
+  and keys, never values (tested on the plan dump, its JSON and the errors).
+
+Where GitHub documents no order, ours is: an object-valued matrix expression
+has its axes sorted by name; keys an `include` entry adds to a new combination
+are sorted. Fuzz targets `FuzzGlob` and `FuzzBuild`.

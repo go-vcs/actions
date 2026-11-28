@@ -1,0 +1,228 @@
+package plan
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/go-vcs/actions/workflow"
+)
+
+// Event is what happened, reduced to what trigger filters read.
+type Event struct {
+	Name    string   // push, pull_request, workflow_dispatch, schedule, ...
+	Ref     string   // push: the pushed ref (refs/heads/x or refs/tags/x); others: the head or run ref
+	BaseRef string   // pull_request*: the target branch
+	Action  string   // activity type: opened, synchronize, published, ...
+	Files   []string // changed paths; nil means unknown: path filters are then not evaluated
+	Cron    string   // schedule: the expression that fired
+}
+
+const (
+	headsPrefix = "refs/heads/"
+	tagsPrefix  = "refs/tags/"
+
+	// MaxFiles bounds the changed-file list a path filter reads (GitHub's own
+	// push payload stops at 3000).
+	MaxFiles = 3000
+)
+
+var defaultTypes = map[string][]string{
+	"pull_request":        {"opened", "synchronize", "reopened"},
+	"pull_request_target": {"opened", "synchronize", "reopened"},
+}
+
+// Matches reports whether the event triggers the workflow.
+func Matches(w *workflow.Workflow, ev Event) (bool, error) {
+	cfg, ok := w.On[ev.Name]
+	if !ok {
+		return false, nil
+	}
+	if cfg == nil {
+		cfg = &workflow.Event{}
+	}
+	switch ev.Name {
+	case "schedule":
+		return hasString(normaliseAll(cfg.Crons), normaliseCron(ev.Cron)), nil
+	case "workflow_dispatch", "workflow_call":
+		return true, nil
+	}
+	types := cfg.Types
+	if len(types) == 0 {
+		types = defaultTypes[ev.Name]
+	}
+	if len(types) > 0 && ev.Action != "" && !hasString(types, ev.Action) {
+		return false, nil
+	}
+	hasBranch := len(cfg.Branches)+len(cfg.BranchesIgnore) > 0
+	hasTag := len(cfg.Tags)+len(cfg.TagsIgnore) > 0
+	ref, isTag := ev.Ref, false
+	if ev.Name == "pull_request" || ev.Name == "pull_request_target" {
+		ref = ev.BaseRef
+	}
+	switch {
+	case strings.HasPrefix(ref, tagsPrefix):
+		ref, isTag = strings.TrimPrefix(ref, tagsPrefix), true
+	default:
+		ref = strings.TrimPrefix(ref, headsPrefix)
+	}
+	if ev.Name == "push" || ev.Name == "workflow_run" || hasBranch || hasTag {
+		var ok bool
+		var err error
+		switch {
+		case isTag && hasTag:
+			ok, err = refFilter(cfg.Tags, cfg.TagsIgnore, ref)
+		case !isTag && hasBranch:
+			ok, err = refFilter(cfg.Branches, cfg.BranchesIgnore, ref)
+		default:
+			// the other kind of ref is filtered and this one is not: no run;
+			// no filter at all: run
+			ok = !(hasBranch || hasTag)
+		}
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	if isTag || ev.Files == nil || len(cfg.Paths)+len(cfg.PathsIgnore) == 0 {
+		return true, nil
+	}
+	return pathsMatch(cfg, ev.Files)
+}
+
+func refFilter(pos, ignore []string, ref string) (bool, error) {
+	if len(pos) > 0 {
+		return Filter(pos, ref)
+	}
+	for _, p := range ignore {
+		ok, err := Glob(p, ref)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// pathsMatch: with paths, at least one changed file must pass the filter; with
+// paths-ignore, at least one changed file must escape every pattern. An empty
+// (but known) file list matches neither.
+func pathsMatch(cfg *workflow.Event, files []string) (bool, error) {
+	if len(files) > MaxFiles {
+		return false, fmt.Errorf("more than %d changed files", MaxFiles)
+	}
+	for _, f := range files {
+		if len(cfg.Paths) > 0 {
+			ok, err := Filter(cfg.Paths, f)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+			continue
+		}
+		escapes := true
+		for _, p := range cfg.PathsIgnore {
+			ok, err := Glob(p, f)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				escapes = false
+				break
+			}
+		}
+		if escapes {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hasString(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func normaliseCron(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func normaliseAll(l []string) []string {
+	out := make([]string, len(l))
+	for i, s := range l {
+		out[i] = normaliseCron(s)
+	}
+	return out
+}
+
+// MaxInputValue bounds one dispatch input value.
+const MaxInputValue = 64 << 10
+
+// ResolveInputs checks the values given to a workflow_dispatch against the
+// declared inputs and returns them with the defaults filled in. Errors name
+// the input, never its value.
+func ResolveInputs(w *workflow.Workflow, given map[string]string) (map[string]string, error) {
+	var decl map[string]*workflow.Input
+	if ev := w.On["workflow_dispatch"]; ev != nil {
+		decl = ev.Inputs
+	}
+	names := make([]string, 0, len(given))
+	for k := range given {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		if _, ok := decl[k]; !ok {
+			return nil, fmt.Errorf("input %q is not declared by the workflow", k)
+		}
+		if len(given[k]) > MaxInputValue {
+			return nil, fmt.Errorf("input %q is larger than %d bytes", k, MaxInputValue)
+		}
+	}
+	out := make(map[string]string, len(decl))
+	for k, in := range decl {
+		v, set := given[k]
+		if !set {
+			if in.Required && !in.HasDefault {
+				return nil, fmt.Errorf("input %q is required", k)
+			}
+			if in.HasDefault {
+				v = in.Default
+			} else if in.Type == "boolean" {
+				v = "false"
+			}
+		}
+		if err := checkInput(k, in, v, set || in.HasDefault); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func checkInput(name string, in *workflow.Input, v string, present bool) error {
+	if !present {
+		return nil
+	}
+	switch in.Type {
+	case "boolean":
+		if v != "true" && v != "false" {
+			return fmt.Errorf("input %q must be true or false", name)
+		}
+	case "number":
+		if _, err := strconv.ParseFloat(v, 64); err != nil {
+			return fmt.Errorf("input %q must be a number", name)
+		}
+	case "choice":
+		if !hasString(in.Options, v) {
+			return fmt.Errorf("input %q is not one of its options", name)
+		}
+	}
+	return nil
+}

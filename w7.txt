@@ -1,0 +1,1 @@
+parse.go:138:	if p.visited > p.lim.MaxNodes {

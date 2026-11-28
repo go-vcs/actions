@@ -100,11 +100,12 @@ func Parse(data []byte, lim Limits) (*Workflow, error) {
 	if err := dec.Decode(&second); !errors.Is(err, io.EOF) {
 		return nil, errAt(nil, "more than one YAML document")
 	}
-	if len(doc.Content) != 1 {
-		return nil, errAt(nil, "empty document")
+	var root *yaml.Node // nil reads as a dangling node: an error, never a crash
+	if len(doc.Content) > 0 {
+		root = doc.Content[0]
 	}
 	p := &parser{lim: lim}
-	return p.workflow(doc.Content[0])
+	return p.workflow(root)
 }
 
 var yamlLine = regexp.MustCompile(`^yaml: (?:line (\d+): )?`)

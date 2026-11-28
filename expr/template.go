@@ -88,16 +88,24 @@ func (t *Template) Eval(env *Env) (any, error) {
 		return Eval(t.parts[0].node, env)
 	}
 	lim := env.Limits.withDefaults()
+	ev := &evaluator{env: env, lim: lim} // one work budget for the whole template
 	var sb strings.Builder
 	for _, p := range t.parts {
 		if p.node == nil {
 			sb.WriteString(p.lit)
 		} else {
-			v, err := Eval(p.node, env)
+			v, err := ev.eval(p.node)
 			if err != nil {
 				return nil, err
 			}
-			sb.WriteString(ToString(v))
+			s := ToString(v)
+			if sb.Len()+len(s) > lim.MaxResult { // before the copy
+				return nil, errAt(-1, "string longer than %d bytes", lim.MaxResult)
+			}
+			if err := ev.charge(len(s)); err != nil {
+				return nil, err
+			}
+			sb.WriteString(s)
 		}
 		if sb.Len() > lim.MaxResult {
 			return nil, errAt(-1, "string longer than %d bytes", lim.MaxResult)

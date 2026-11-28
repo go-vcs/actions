@@ -40,10 +40,14 @@ Bounds (all overridable, none removable; each has a test proving the refusal):
 expression length 21000 bytes, AST depth 100 (also bounds parser and evaluator
 recursion), results 1 MiB, `fromJSON` input 64 KiB / depth 32 / 10000 values,
 template 256 KiB / 256 expressions, and a cumulative work budget per evaluation
-(`MaxWork`, 16 MiB of bytes built, nodes visited and keys scanned: a 21000-byte
-expression cannot make 100 calls of a 1 MiB `toJSON`). `toJSON` stops writing at
-the result bound while it walks the value. Case folding is ASCII only and one
-mapping for `==`, `<`, `contains`, `startsWith`, `endsWith` and property names;
+(`MaxWork`, 16M units, the step bound: every node visited, key scanned or
+sorted, element compared or flattened, and byte copied costs a unit, so
+iteration that allocates nothing is bounded too; one budget covers a whole
+template). Typed context values are converted once per evaluation, charged per
+node. `toJSON` stops writing at the result bound while it walks the value.
+Case folding is ASCII only (GitHub folds Unicode, so `'É' == 'é'` is false here)
+and one mapping for `==`, `<`, `contains`, `startsWith`, `endsWith` and property
+names; `format` placeholders are plain decimal indexes (`{00}` is refused);
 when several keys match a property case-insensitively, the smallest key wins.
 `startsWith`, `endsWith` and `contains` are false for arrays and objects used as
 text. Errors name positions and source tokens,

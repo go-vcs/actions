@@ -32,12 +32,12 @@ func TestFormatErrorsNeverEchoPlaceholders(t *testing.T) {
 }
 
 func TestFormatPlaceholderIsDigitsOnly(t *testing.T) {
-	for _, ph := range []string{"-0", "+0", " 0", "0 ", "", "0x0", "00a", "٣"} {
+	for _, ph := range []string{"-0", "+0", " 0", "0 ", "", "0x0", "00a", "٣", "00", "01"} {
 		if _, err := Evaluate("format('{"+ph+"}', 'x')", nil); err == nil {
 			t.Errorf("{%s} accepted", ph)
 		}
 	}
-	if v, err := Evaluate("format('{00}-{0}', 'x')", nil); err != nil || v != "x-x" {
+	if v, err := Evaluate("format('{0}-{0}-{1}', 'x', 'y')", nil); err != nil || v != "x-x-y" {
 		t.Errorf("%v %v", v, err)
 	}
 }

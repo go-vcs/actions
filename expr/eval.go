@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,16 +67,87 @@ func (ev *evaluator) context(name string) (any, bool, error) {
 	lk := asciiLower(name)
 	v, ok := ev.ctx[lk]
 	if ok && !ev.normed[lk] {
-		v = norm(v)
+		d, _, err := ev.deep(v, ev.lim.MaxJSONDepth*4)
+		if err != nil {
+			return nil, false, err
+		}
+		v = d
 		ev.ctx[lk] = v
 		ev.normed[lk] = true
-		if m, isMap := v.(map[string]any); isMap {
-			if err := ev.charge(len(m)); err != nil {
-				return nil, false, err
-			}
-		}
 	}
 	return v, ok, nil
+}
+
+// deep converts a context value, once per evaluation, to the JSON-shaped
+// types ([]any, map[string]any, string, float64, bool, nil) all the way down,
+// so that no later access converts (copies) anything again. Every node costs
+// one unit, which is what bounds a huge, shared or cyclic value; deeper than
+// depth is null. A subtree that needs no conversion is returned as it is.
+func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
+	if err := ev.charge(1); err != nil {
+		return nil, false, err
+	}
+	if depth < 0 {
+		return nil, true, nil
+	}
+	switch x := v.(type) {
+	case nil, bool, string, float64:
+		return v, false, nil
+	case []any:
+		var out []any
+		for i, e := range x {
+			c, changed, err := ev.deep(e, depth-1)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed && out == nil {
+				out = append([]any(nil), x...)
+			}
+			if out != nil {
+				out[i] = c
+			}
+		}
+		if out != nil {
+			return out, true, nil
+		}
+		return v, false, nil
+	case map[string]any:
+		var out map[string]any
+		for k, e := range x {
+			c, changed, err := ev.deep(e, depth-1)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed && out == nil {
+				out = make(map[string]any, len(x))
+				for k2, e2 := range x {
+					out[k2] = e2
+				}
+			}
+			if out != nil {
+				out[k] = c
+			}
+		}
+		if out != nil {
+			return out, true, nil
+		}
+		return v, false, nil
+	}
+	n := norm(v) // one level, of a typed value: its elements are visited below
+	switch n.(type) {
+	case []any, map[string]any:
+		d, _, err := ev.deep(n, depth)
+		return d, true, err
+	}
+	return n, true, nil
+}
+
+// sorted returns a map's keys in order, charging what sorting them costs.
+func (ev *evaluator) sorted(m map[string]any) ([]string, error) {
+	if err := ev.charge(len(m) * (1 + bits.Len(uint(len(m))))); err != nil {
+		return nil, err
+	}
+	return sortedKeys(m), nil
 }
 
 // errBudget is the refusal of an evaluation that has done too much work. It
@@ -160,15 +232,12 @@ type evaluator struct {
 	normed map[string]bool
 }
 
-// chargeRecv charges the keys a property lookup may scan.
-func (ev *evaluator) chargeRecv(r any) error {
-	switch x := r.(type) {
-	case map[string]any:
-		return ev.charge(len(x))
-	case filtered:
-		return ev.charge(len(x))
+// weight is what comparing or copying a value costs: its length for a string.
+func weight(v any) int {
+	if s, ok := v.(string); ok {
+		return 1 + len(s)
 	}
-	return nil
+	return 1
 }
 
 func (ev *evaluator) eval(n Node) (any, error) {
@@ -195,11 +264,7 @@ func (ev *evaluator) eval(n Node) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		r = normTop(r)
-		if err := ev.chargeRecv(r); err != nil {
-			return nil, err
-		}
-		return property(r, n.name), nil
+		return ev.property(normTop(r), n.name)
 	case indexNode:
 		r, err := ev.eval(n.recv)
 		if err != nil {
@@ -209,11 +274,7 @@ func (ev *evaluator) eval(n Node) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		r = normTop(r)
-		if err := ev.chargeRecv(r); err != nil {
-			return nil, err
-		}
-		return index(r, i), nil
+		return ev.index(normTop(r), i)
 	case starNode:
 		r, err := ev.eval(n.recv)
 		if err != nil {
@@ -221,15 +282,22 @@ func (ev *evaluator) eval(n Node) (any, error) {
 		}
 		if f, ok := r.(filtered); ok { // .*.* flattens one more level
 			out := filtered{}
+			if err := ev.charge(len(f)); err != nil {
+				return nil, err
+			}
 			for _, e := range f {
-				if err := ev.charge(1); err != nil {
-					return nil, err
-				}
 				switch y := norm(e).(type) {
 				case []any:
+					if err := ev.charge(len(y)); err != nil {
+						return nil, err
+					}
 					out = append(out, y...)
 				case map[string]any:
-					for _, k := range sortedKeys(y) {
+					ks, err := ev.sorted(y)
+					if err != nil {
+						return nil, err
+					}
+					for _, k := range ks {
 						out = append(out, y[k])
 					}
 				}
@@ -240,8 +308,12 @@ func (ev *evaluator) eval(n Node) (any, error) {
 		case []any:
 			return filtered(x), nil
 		case map[string]any:
+			ks, err := ev.sorted(x)
+			if err != nil {
+				return nil, err
+			}
 			out := make(filtered, 0, len(x))
-			for _, k := range sortedKeys(x) {
+			for _, k := range ks {
 				out = append(out, x[k])
 			}
 			return out, nil
@@ -260,6 +332,9 @@ func (ev *evaluator) eval(n Node) (any, error) {
 		}
 		r, err := ev.eval(n.r)
 		if err != nil {
+			return nil, err
+		}
+		if err := ev.charge(weight(norm(l)) + weight(norm(r))); err != nil { // comparing strings reads them
 			return nil, err
 		}
 		return compare(n.op, l, r), nil
@@ -315,17 +390,27 @@ func compare(op string, l, r any) bool {
 
 // property reads recv.name: objects case-insensitively, a filtered array maps
 // over its elements, anything else is null.
-func property(recv any, name string) any {
+func (ev *evaluator) property(recv any, name string) (any, error) {
 	if f, ok := recv.(filtered); ok {
+		if err := ev.charge(len(f)); err != nil {
+			return nil, err
+		}
 		out := make(filtered, 0, len(f))
 		for _, e := range f {
-			out = append(out, property(norm(e), name))
+			v, err := ev.property(norm(e), name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
 		}
-		return out
+		return out, nil
 	}
 	m, _ := norm(recv).(map[string]any) // a nil map reads as empty
 	if v, ok := m[name]; ok {
-		return v
+		return v, nil
+	}
+	if err := ev.charge(len(m)); err != nil { // the scan below
+		return nil, err
 	}
 	// No exact key: the ASCII case-insensitive matches are ranked by key and
 	// the smallest wins, so the answer never depends on map order.
@@ -337,7 +422,7 @@ func property(recv any, name string) any {
 			best, val, found = k, v, true
 		}
 	}
-	return val
+	return val, nil
 }
 
 // normTop normalises a receiver, leaving the `.*` filter result as it is.
@@ -348,10 +433,10 @@ func normTop(r any) any {
 	return norm(r)
 }
 
-func index(recv, idx any) any {
+func (ev *evaluator) index(recv, idx any) (any, error) {
 	switch i := norm(idx).(type) {
 	case string:
-		return property(recv, i)
+		return ev.property(recv, i)
 	case float64:
 		var arr []any
 		switch r := recv.(type) {
@@ -361,11 +446,11 @@ func index(recv, idx any) any {
 			arr, _ = norm(recv).([]any)
 		}
 		if arr == nil || math.IsNaN(i) || i < 0 || i >= float64(len(arr)) {
-			return nil
+			return nil, nil
 		}
-		return arr[int(i)]
+		return arr[int(i)], nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (ev *evaluator) call(n callNode) (any, error) {
@@ -390,17 +475,19 @@ func (ev *evaluator) call(n callNode) (any, error) {
 	case "always":
 		return true, nil
 	case "contains":
-		return contains(args[0], args[1]), nil
-	case "startswith":
+		return ev.contains(args[0], args[1])
+	case "startswith", "endswith":
 		if !isScalar(args[0]) || !isScalar(args[1]) {
 			return false, nil
 		}
-		return strings.HasPrefix(asciiLower(ToString(args[0])), asciiLower(ToString(args[1]))), nil
-	case "endswith":
-		if !isScalar(args[0]) || !isScalar(args[1]) {
-			return false, nil
+		a, b := ToString(args[0]), ToString(args[1])
+		if err := ev.charge(len(a) + len(b) + 1); err != nil { // the two lower-cased copies
+			return nil, err
 		}
-		return strings.HasSuffix(asciiLower(ToString(args[0])), asciiLower(ToString(args[1]))), nil
+		if n.name == "startswith" {
+			return strings.HasPrefix(asciiLower(a), asciiLower(b)), nil
+		}
+		return strings.HasSuffix(asciiLower(a), asciiLower(b)), nil
 	case "format":
 		return ev.format(n, args)
 	case "join":
@@ -430,22 +517,30 @@ func (ev *evaluator) call(n callNode) (any, error) {
 	return nil, errAt(n.pos, "unknown function %q", n.name)
 }
 
-func contains(search, item any) bool {
+func (ev *evaluator) contains(search, item any) (any, error) {
 	switch s := norm(search).(type) {
 	case []any:
+		ci := weight(norm(item))
 		for _, e := range s {
+			if err := ev.charge(weight(norm(e)) + ci); err != nil {
+				return nil, err
+			}
 			if Equal(e, item) {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	case map[string]any:
-		return false
+		return false, nil
 	}
 	if !isScalar(search) || !isScalar(item) {
-		return false
+		return false, nil
 	}
-	return strings.Contains(asciiLower(ToString(search)), asciiLower(ToString(item)))
+	a, b := ToString(search), ToString(item)
+	if err := ev.charge(len(a) + len(b) + 1); err != nil { // the two lower-cased copies
+		return nil, err
+	}
+	return strings.Contains(asciiLower(a), asciiLower(b)), nil
 }
 
 // isScalar is true for null, booleans, numbers and strings: the values the
@@ -485,13 +580,17 @@ func (ev *evaluator) format(n callNode, args []any) (any, error) {
 			// can come from a secret, so no error ever repeats it.
 			ph := f[i+1 : i+j]
 			idx, err := strconv.Atoi(ph)
-			if err != nil || ph == "" || strings.Trim(ph, "0123456789") != "" {
+			if err != nil || ph == "" || strings.Trim(ph, "0123456789") != "" || len(ph) > 1 && ph[0] == '0' {
 				return nil, errAt(n.pos, "format: invalid placeholder")
 			}
 			if idx >= len(rest) {
 				return nil, errAt(n.pos, "format: a placeholder has no argument")
 			}
-			sb.WriteString(ToString(rest[idx]))
+			s := ToString(rest[idx])
+			if err := ev.tooBig(n, sb.Len()+len(s)); err != nil { // before the copy
+				return nil, err
+			}
+			sb.WriteString(s)
 			i += j
 		case '}':
 			if i+1 < len(f) && f[i+1] == '}' {
@@ -503,11 +602,11 @@ func (ev *evaluator) format(n callNode, args []any) (any, error) {
 		default:
 			sb.WriteByte(c)
 		}
-		if err := ev.tooBig(n, sb.Len()); err != nil {
-			return nil, err
-		}
 	}
-	if err := ev.charge(sb.Len()); err != nil {
+	if err := ev.tooBig(n, sb.Len()); err != nil { // the literal text counts too
+		return nil, err
+	}
+	if err := ev.charge(len(f) + sb.Len()); err != nil { // the scan and the result
 		return nil, err
 	}
 	return sb.String(), nil
@@ -524,16 +623,21 @@ func (ev *evaluator) join(n callNode, args []any) (any, error) {
 	}
 	var sb strings.Builder
 	for i, e := range arr {
+		s := ToString(e)
+		add := len(s)
+		if i > 0 {
+			add += len(sep)
+		}
+		if err := ev.tooBig(n, sb.Len()+add); err != nil { // before the copy
+			return nil, err
+		}
+		if err := ev.charge(add + 1); err != nil { // the element and its separator
+			return nil, err
+		}
 		if i > 0 {
 			sb.WriteString(sep)
 		}
-		sb.WriteString(ToString(e))
-		if err := ev.tooBig(n, sb.Len()); err != nil {
-			return nil, err
-		}
-	}
-	if err := ev.charge(sb.Len()); err != nil {
-		return nil, err
+		sb.WriteString(s)
 	}
 	return sb.String(), nil
 }
@@ -558,9 +662,13 @@ func (ev *evaluator) fromJSON(n callNode, v any) (any, error) {
 	if !ok {
 		return nil, errAt(n.pos, "fromJSON takes a string")
 	}
-	out, err := DecodeJSON([]byte(s), ev.lim)
+	out, err := DecodeJSON([]byte(s), ev.lim) // reads at most the decoder's own bound
 	if err != nil {
 		return nil, errAt(n.pos, "fromJSON: %s", err.Error())
+	}
+	ev.work += len(s)                                                 // one unit per byte read; the check is the first node's, below
+	if _, _, err := ev.deep(out, ev.lim.MaxJSONDepth*4); err != nil { // one unit per decoded node
+		return nil, err
 	}
 	return out, nil
 }

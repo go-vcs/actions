@@ -19,6 +19,11 @@ func sweepEnv(lim Limits) *Env {
 			"n": map[string]any{"m": map[string]any{"k": "v"}},
 		},
 		"env": map[string]string{"A": "b"},
+		"inputs": map[string]any{
+			"l": []string{"a", "B"}, "m": map[string]string{"k": "v"},
+			"o": []map[string]any{{"x": 1}, {"X": 2}}, "p": [][]int{{1, 2}, {3}},
+			"q": []any{map[string]any{"x": 1.0}, map[string]any{"x": 2.0}},
+		},
 	}}
 }
 
@@ -47,6 +52,11 @@ func TestWorkBudgetSweep(t *testing.T) {
 		"fromJSON('[[1,2],[3]]').*.*", "!github.a", "github.a[0] < 2 && github.n.m.k == 'V'",
 		"join(github.a.*.b, '-')", "join(github.a)", "format('{0}{1}', github.n.m.k, 'z')", "toJSON(github)",
 		"contains(github.a, 2)", "startsWith(github.n.m.k, 'v') || 0", "endsWith('abc', 'c')", "hashFiles('x', 'y')",
+		"inputs.q.*.x", "inputs.q.*.x.*", "format('abc')", "format('{0}', 'xyz')", "join(inputs.q.*.x, '+')", "inputs.q.*.*", "fromJSON('[1]')",
+		"inputs.l", "inputs.l[1]", "inputs.m.k", "inputs.*", "inputs.l.*", "inputs.o.*.x", "inputs.o.*.X", "inputs.p.*.*", "inputs.*.*",
+		"github.*.M", "github.a.*.zz", "github.n.*.K", "contains('abc', 'B')", "contains(github.a, 'x')", "contains(inputs.l, 'b')",
+		"startsWith('ab', 'A')", "'abc' < 'abd'", "github.n.m.k == 'v'", "github.n.m.k != 'V'", "format('{0}{0}', 'ab')", "format('{{x}}')",
+		"join(github.a, '')", "join(inputs.l)", "fromJSON('[1,2]')", "fromJSON('[[1],{\"a\":[2,3]}]')[1].a", "toJSON(github.a)", "toJSON(inputs)",
 		"env", "github", "toJSON(env)", "github.n.*", "github.a.*", "github.a[2]", "env.A", "success() && always()", "fromJSON('{\"a\":1}').a", "github.a[1.0]", "github.b || github.a[0]",
 	} {
 		c, want := cost(t, src)

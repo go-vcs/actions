@@ -233,7 +233,7 @@ func TestToJSONStopsWhileWalking(t *testing.T) {
 
 func TestToJSONSharedValuesAreBoundedByOutput(t *testing.T) {
 	var v any = "x"
-	for i := 0; i < 60; i++ { // 2^60 paths through one shared value
+	for i := 0; i < 22; i++ { // 2^22 paths through one shared value (TestToJSONWalkStopsAtTheBound counts the visits)
 		v = []any{v, v}
 	}
 	env := &Env{Contexts: map[string]any{"matrix": v}, Limits: Limits{MaxJSONDepth: 64}}

@@ -15,3 +15,31 @@ package comment. It is milestone 5 of the
 [design](https://github.com/go-vcs/forge/blob/main/docs/design.md): workflow
 parsing and planning (matrix, `needs`, expressions) and the server side of the
 gitea-runner protocol, reusable without the forge.
+
+## `expr`: the expression language
+
+`github.com/go-vcs/actions/expr` lexes, parses and evaluates the `${{ }}`
+language of GitHub Actions, with no forge knowledge. Contexts (`github`, `env`,
+`vars`, `job`, `jobs`, `steps`, `runner`, `secrets`, `strategy`, `matrix`,
+`needs`, `inputs`) are passed in as JSON-shaped values; `hashFiles` and the
+status functions (`success`, `failure`, `always`, `cancelled`) are interfaces
+the caller implements.
+
+```go
+v, err := expr.Evaluate("contains(github.event.labels.*.name, 'bug') && matrix.os == 'linux'",
+	&expr.Env{Contexts: map[string]any{"github": ev, "matrix": m}})
+tp, _ := expr.ParseCondition("${{ failure() }}", expr.Limits{})
+ok, err := tp.EvalCondition(env) // implicit success() && when no status function
+```
+
+Semantics follow the GitHub documentation (coercion, case-insensitive string
+comparison and property names, `.*` filters, truthiness) and were read against
+nektos/act's `pkg/exprparser`.
+
+Bounds (all overridable, none removable; each has a test proving the refusal):
+expression length 21000 bytes, AST depth 100 (also bounds parser and evaluator
+recursion), results 1 MiB, `fromJSON` input 64 KiB / depth 32 / 10000 values,
+template 256 KiB / 256 expressions. Errors name positions and source tokens,
+never evaluated values: a secret flowing through an expression cannot reach an
+error message (tested). Fuzz targets: `FuzzParse`, `FuzzEvaluate`,
+`FuzzTemplate`, `FuzzDecodeJSON`, seeded from `expr/testdata/seeds.txt`.

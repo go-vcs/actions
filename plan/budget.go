@@ -116,8 +116,8 @@ func (b *budget) tick() {
 	if b.ticks.Add(1)&63 != 0 {
 		return
 	}
-	if err := b.ctx.Err(); err != nil {
-		panic(stop{fmt.Errorf("plan stopped: %w", err)})
+	if b.ctx.Err() != nil {
+		panic(stop{fmt.Errorf("plan stopped: %w", context.Cause(b.ctx))})
 	}
 }
 
@@ -183,8 +183,8 @@ const bigCharge = 4096
 
 // alive stops the plan when its deadline has passed or it was cancelled.
 func (b *budget) alive() {
-	if err := b.ctx.Err(); err != nil {
-		panic(stop{fmt.Errorf("plan stopped: %w", err)})
+	if b.ctx.Err() != nil {
+		panic(stop{fmt.Errorf("plan stopped: %w", context.Cause(b.ctx))})
 	}
 }
 

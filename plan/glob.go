@@ -460,12 +460,13 @@ func (e *EventMeter) Limit() int64 { return e.m.limit }
 // not replaced by the one of the first plan the meter was made for. done must
 // be called when the call returns.
 func (b *budget) withMeter(m *meter) (*budget, func()) {
-	ctx, cancel := context.WithCancel(b.ctx)
-	release := context.AfterFunc(m.ctx, cancel)
+	ctx, cancel := context.WithCancelCause(b.ctx)
+	// the cause carries the event's own reason (its deadline), not a bare cancel
+	release := context.AfterFunc(m.ctx, func() { cancel(context.Cause(m.ctx)) })
 	v := *b
 	v.fm = m
 	v.ctx = ctx
-	return &v, func() { release(); cancel() }
+	return &v, func() { release(); cancel(nil) }
 }
 
 // cpatOf is the compiled form of pattern, compiled once per plan; the compile

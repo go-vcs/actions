@@ -208,17 +208,24 @@ func TestShouldRunEvaluationError(t *testing.T) {
 	}
 }
 
-// A bad pattern in a filter is refused wherever it is read.
+// A bad pattern in a filter is refused wherever it is read: at parse time for
+// a parsed workflow, and by Matches for one built by hand.
 func TestMatchesRefusesBadPatterns(t *testing.T) {
 	for _, c := range []struct {
 		name, on string
+		cfg      workflow.Event
 		ev       Event
 	}{
-		{"branches-ignore", "push: {branches-ignore: ['[']}", Event{Name: "push", Ref: "refs/heads/main"}},
-		{"paths", "push: {paths: ['[']}", Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}},
-		{"paths-ignore", "push: {paths-ignore: ['[']}", Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}},
+		{"branches-ignore", "push: {branches-ignore: ['[']}", workflow.Event{BranchesIgnore: []string{"["}}, Event{Name: "push", Ref: "refs/heads/main"}},
+		{"paths", "push: {paths: ['[']}", workflow.Event{Paths: []string{"["}}, Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}},
+		{"paths-ignore", "push: {paths-ignore: ['[']}", workflow.Event{PathsIgnore: []string{"["}}, Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}},
 	} {
-		w := parse(t, "on:\n  "+c.on+"\njobs:\n  a: {runs-on: x, steps: [{run: y}]}\n")
+		src := "on:\n  " + c.on + "\njobs:\n  a: {runs-on: x, steps: [{run: y}]}\n"
+		if _, err := workflow.Parse([]byte(src), workflow.DefaultLimits()); err == nil {
+			t.Errorf("%s: the parser accepted it", c.name)
+		}
+		// built by hand, as onPush does: the planner still refuses it
+		w := onPush(c.cfg)
 		if ok, err := New(w, Options{}).Matches(c.ev); err == nil || ok {
 			t.Errorf("%s: %v %v", c.name, ok, err)
 		}

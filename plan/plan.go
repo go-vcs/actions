@@ -383,7 +383,9 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 				vals = []any{v}
 			}
 			for _, e := range vals {
-				j.RunsOn = append(j.RunsOn, b.mask(expr.ToString(e)))
+				l := b.mask(expr.ToString(e))
+				b.retain(len(l) + 16) // what the job keeps of the label
+				j.RunsOn = append(j.RunsOn, l)
 			}
 		}
 		if j.ContinueOnError, err = boolField(src.ContinueOnError, false, ev); err != nil {
@@ -422,7 +424,9 @@ func jobName(b *budget, src *workflow.Job, id string, c Combo, ev func(string) (
 		if err != nil {
 			return "", err
 		}
-		return b.mask(expr.ToString(v)), nil
+		name := b.mask(expr.ToString(v))
+		b.retain(len(name) + 16) // what the job keeps of its name
+		return name, nil
 	}
 	if len(c.Keys) == 0 {
 		return b.mask(id), nil
@@ -436,8 +440,9 @@ func jobName(b *budget, src *workflow.Job, id string, c Combo, ev func(string) (
 			return "", fmt.Errorf("the default name is longer than %d bytes", maxName)
 		}
 	}
-	b.charge(total)
-	return b.mask(id + " (" + strings.Join(parts, ", ") + ")"), nil
+	name := b.mask(id + " (" + strings.Join(parts, ", ") + ")")
+	b.retain(total) // charges the build and bounds what the job keeps
+	return name, nil
 }
 
 // boolField resolves a true/false/expression field; empty gives def.

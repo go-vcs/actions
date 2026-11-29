@@ -605,6 +605,12 @@ func (p *parser) event(kv pair) (*Event, error) {
 		if len(list) > p.lim.MaxAxisValues {
 			return nil, errAt(f.val, "more than %d entries in %s", p.lim.MaxAxisValues, f.key)
 		}
+		switch f.key {
+		case "branches", "tags", "paths", "branches-ignore", "tags-ignore", "paths-ignore":
+			if err := CheckFilter(list, !strings.HasSuffix(f.key, "-ignore")); err != nil {
+				return nil, errAt(f.val, "on.%s.%s: %v", kv.key, f.key, err)
+			}
+		}
 		*dst = list
 	}
 	if len(e.Branches) > 0 && len(e.BranchesIgnore) > 0 {

@@ -138,7 +138,7 @@ func hostileScenarios() map[string]scenario {
 	}
 	// every scenario is ACCEPTED and its work really done, never refused: a
 	// refused one would be skipped by the ratio and prove nothing
-	m["class atoms"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files), Options{}}
+	m["class atoms"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:100]), Options{}} // as many as the filter ceiling serves
 	m["class atoms 40"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:40]), Options{}}
 	m["double star"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat("**/a", 12) + "']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files), Options{}}
 	big := strings.Repeat("v", 1200)

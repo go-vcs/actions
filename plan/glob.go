@@ -136,6 +136,13 @@ const filterK = 2
 // lower it to reach the refusal that real inputs would need gigabytes for.
 var countLimit int64 = math.MaxInt
 
+// maxFilterWork is the absolute ceiling of one filter call's meter, whatever
+// the input: about a second of work. The meter is proportional to the input,
+// and a small workflow multiplies it (1000 aliases of a 1 KB pattern against
+// a 4 KB name cost 4.2e9 units); a call that needs more is refused up front,
+// with an error, which a caller reads as "run or fail", never as "no match".
+const maxFilterWork = 1 << 30
+
 // atomsOf is the compiled form of pattern, compiled once per plan; miss tells
 // the caller it paid for the compile. The compile is not charged here: it is
 // linear in len(pattern) <= MaxPattern, and every caller adds it to its meter.
@@ -177,7 +184,7 @@ func (b *budget) forFilter(patterns, subjects []string) (*budget, error) {
 	for _, s := range subjects {
 		cells += int64(min(len(s), MaxSubject)) + 1 // a longer subject is refused, not matched
 	}
-	need, ok := filterNeed(pbytes, weight, cells, int64(len(patterns))*int64(len(subjects)), countLimit)
+	need, ok := filterNeed(pbytes, weight, cells, int64(len(patterns))*int64(len(subjects)), min(countLimit, maxFilterWork))
 	if !ok {
 		return nil, errPlanBudget
 	}

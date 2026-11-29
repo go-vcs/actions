@@ -154,21 +154,21 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 	}
 	pat := strings.Repeat(class, 9) + "z"
 	w := parse(t, "on:\n  push:\n    paths: ['"+pat+"']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
-	files := make([]string, MaxFiles)
+	files := make([]string, 100) // what the filter ceiling serves of this pattern
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
 	p := New(w, Options{})
-	// the filter's budget is sized from what it was given (patterns and paths),
-	// so a legitimate push is never refused, whatever its size; the work done is
-	// what was charged, and the cost detector (cost_test.go) bounds the ratio
-	within(t, 30*time.Second, "3000 class matches", func() {
+	// the filter's budget is sized from what it was given (patterns and paths);
+	// the work done is what was charged, and the cost detector (cost_test.go)
+	// bounds the ratio
+	within(t, 30*time.Second, "100 class matches", func() {
 		ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
 		if err != nil || ok {
 			t.Errorf("%v %v, want false and no error", ok, err)
 		}
-		if p.b.spent() < MaxFiles*MaxSubject {
-			t.Errorf("3000 class matches were charged only %d", p.b.spent())
+		if p.b.spent() < len(files)*MaxSubject {
+			t.Errorf("100 class matches were charged only %d", p.b.spent())
 		}
 	})
 	// the charge is the work: one match is weight * cells

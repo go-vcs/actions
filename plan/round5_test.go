@@ -61,9 +61,15 @@ func TestRound5PathFiltersShareOneBudget(t *testing.T) {
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
-	// the filter's budget is proportional to its input: a push this large is
-	// matched (false: no path ends in b), never refused and never skipped
+	// the filter's budget is proportional to its input up to the absolute
+	// ceiling: a push this large (1001 weight x 12M cells) is over it, so it is
+	// refused with an error, never skipped
 	ok, err := Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: files})
+	if ok || !errors.Is(err, ErrBudget) {
+		t.Fatalf("%v %v", ok, err)
+	}
+	// a third of it fits, and is matched (false: no path ends in b)
+	ok, err = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: files[:60]})
 	if err != nil || ok {
 		t.Fatalf("%v %v", ok, err)
 	}
@@ -187,7 +193,7 @@ jobs:
         include: [{v: 1, z: 9}, {w: 3}]
         exclude: [{v: 2, o: q}]
     steps: [{run: a}]
-`, []string{"sekret"}, 4116},
+`, []string{"sekret"}, 4292},
 		{"expr-matrix", `
 on: push
 jobs:
@@ -196,7 +202,7 @@ jobs:
     strategy:
       matrix: ${{ fromJSON('{"v":[1,2],"include":[{"v":1,"k":2}],"exclude":[{"v":2}]}') }}
     steps: [{run: a}]
-`, nil, 951},
+`, nil, 968},
 		{"axis-expr", `
 on: push
 jobs:
@@ -208,7 +214,7 @@ jobs:
         include: ${{ fromJSON('[{"v":1,"k":2}]') }}
         exclude: ${{ fromJSON('[{"v":2}]') }}
     steps: [{run: a}]
-`, nil, 931},
+`, nil, 948},
 		{"deferred", `
 on: push
 jobs:
@@ -220,7 +226,7 @@ jobs:
       matrix:
         k: ${{ fromJSON(needs.a.outputs.l) }}
     steps: [{run: a}]
-`, []string{"b"}, 619},
+`, []string{"b"}, 636},
 	}
 	for _, c := range cases {
 		got := exactWork(t, c.src, c.mask...)

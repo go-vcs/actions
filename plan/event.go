@@ -146,6 +146,14 @@ func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 	if len(files) > MaxFiles {
 		return false, fmt.Errorf("more than %d changed files", MaxFiles)
 	}
+	// every name is checked before any is matched, so the answer does not depend
+	// on the order of the changed files: [match, long] and [long, match] are both
+	// an error, which a caller reads as "run or fail", never as "no match"
+	for _, f := range files {
+		if len(f) > MaxSubject {
+			return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
+		}
+	}
 	patterns := cfg.Paths
 	if len(patterns) == 0 {
 		patterns = cfg.PathsIgnore

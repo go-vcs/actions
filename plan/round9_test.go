@@ -256,7 +256,7 @@ func TestRound9DeadlineStopsWorkInProgress(t *testing.T) {
 	skipBig(t)
 	class := "[" + strings.Repeat("abcdefghij", 10) + "]"
 	w := parse(t, "on:\n  push:\n    paths: ['"+strings.Repeat(class, 9)+"z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
-	files := make([]string, MaxFiles)
+	files := make([]string, 100) // the most the filter ceiling serves of this pattern
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}

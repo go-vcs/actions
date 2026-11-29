@@ -148,7 +148,7 @@ func TestRound6MatchesNeverTrueWithAnError(t *testing.T) {
 func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 	skipTiming(t)
 	skipBig(t)
-	class :="[" + strings.Repeat("abcdefghij", 10) + "]" // 100 ranges
+	class := "[" + strings.Repeat("abcdefghij", 10) + "]" // 100 ranges
 	if got := (atom{kind: 'c', set: make([]byte, 200)}).weight(); got != 101 {
 		t.Errorf("a class of 100 ranges weighs %d", got)
 	}

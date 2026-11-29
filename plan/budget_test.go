@@ -33,20 +33,20 @@ func TestBudgetSpend(t *testing.T) {
 		t.Fatalf("negative: %v", err)
 	}
 	b = small(10)
-	b.used = -5
+	b.c.used = -5
 	if err := b.spend(1); !errors.Is(err, ErrBudget) {
 		t.Fatalf("negative used: %v", err)
 	}
 	b = small(math.MaxInt)
-	b.used = math.MaxInt - 1
+	b.c.used = math.MaxInt - 1
 	if err := b.spend(math.MaxInt); !errors.Is(err, ErrBudget) {
 		t.Fatalf("wrap: %v", err)
 	}
 	// a refusal charges nothing
 	b = small(10)
 	_ = b.spend(11)
-	if err := b.spend(10); err != nil || b.used != 10 {
-		t.Fatalf("after a refusal: %v %d", err, b.used)
+	if err := b.spend(10); err != nil || b.c.used != 10 {
+		t.Fatalf("after a refusal: %v %d", err, b.c.used)
 	}
 	// charge stops the plan, and guard returns the refusal as an error
 	if err := catch(func() { small(3).charge(4) }); !errors.Is(err, ErrBudget) {
@@ -70,10 +70,10 @@ func TestBudgetTemplateCompiledOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	used := b.used
+	used := b.c.used
 	c, err := b.template("x ${{ 1 }}")
-	if err != nil || c != a || b.used != used {
-		t.Fatalf("second parse: same=%v used %d->%d %v", c == a, used, b.used, err)
+	if err != nil || c != a || b.c.used != used {
+		t.Fatalf("second parse: same=%v used %d->%d %v", c == a, used, b.c.used, err)
 	}
 	if _, err := b.template("${{ 1 +"); err == nil || errors.Is(err, ErrBudget) {
 		t.Fatalf("a syntax error: %v", err)
@@ -89,7 +89,7 @@ func TestBudgetEval(t *testing.T) {
 	if err != nil || v != "z" {
 		t.Fatalf("%v %v", v, err)
 	}
-	if b.used == 0 {
+	if b.c.used == 0 {
 		t.Error("an evaluation is free")
 	}
 	if _, err := b.eval(nil, "${{ fromJSON('[') }}"); err == nil || errors.Is(err, ErrBudget) {
@@ -99,7 +99,7 @@ func TestBudgetEval(t *testing.T) {
 	if _, err := spent.template("1"); err != nil {
 		t.Fatal(err)
 	}
-	spent.used = 100
+	spent.c.used = 100
 	if err := catch(func() { _, _ = spent.eval(nil, "1") }); !errors.Is(err, ErrBudget) {
 		t.Errorf("nothing left: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestBudgetEval(t *testing.T) {
 	// an evaluation error that uses the budget up exactly is still its own error
 	probe := small(1 << 20)
 	_, _ = probe.eval(nil, "${{ fromJSON('[') }}")
-	exact := small(probe.used)
+	exact := small(probe.c.used)
 	if _, err := exact.eval(nil, "${{ fromJSON('[') }}"); err == nil || errors.Is(err, ErrBudget) {
 		t.Errorf("exact budget: %v", err)
 	}
@@ -143,10 +143,10 @@ func TestBudgetMask(t *testing.T) {
 	if err := catch(func() { small(100, "sec", "ret").mask(strings.Repeat("x", 1000)) }); !errors.Is(err, ErrBudget) {
 		t.Errorf("a string too long to charge: %v", err)
 	}
-	if err := catch(func() { small(7, "sec").mask("abcdefg") }); !errors.Is(err, ErrBudget) {
+	if err := catch(func() { small(7*maskWeight, "sec").mask("abcdefg") }); !errors.Is(err, ErrBudget) {
 		t.Errorf("a charge over the rest: %v", err)
 	}
-	if err := catch(func() { small(8, "sec").mask("abcdefg") }); err != nil {
+	if err := catch(func() { small(7*maskWeight+1, "sec").mask("abcdefg") }); err != nil {
 		t.Errorf("a charge of exactly the rest: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -116,23 +117,84 @@ func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
 		}
 	}()
 	defer guard(&err)
-	return p.b.glob(pattern, s)
+	b, cancel := p.b.view()
+	defer cancel()
+	fb, err := b.forFilter([]string{pattern}, []string{s})
+	if err != nil {
+		return false, err
+	}
+	return fb.glob(pattern, s)
 }
 
-// glob matches under the plan's budget: each pattern is compiled once, and a
-// match is charged what it computes, class ranges included.
+// filterK is the slack of a filter call's meter over the work its input
+// determines: the match table of every (pattern, subject) pair is exactly
+// weight x (len+1) cells, so the meter holds twice that and a regression that
+// does more than the table says is refused.
+const filterK = 2
+
+// atomsOf is the compiled form of pattern, compiled once per plan; miss tells
+// the caller it paid for the compile. The compile is not charged here: it is
+// linear in len(pattern) <= MaxPattern, and every caller adds it to its meter.
+func (b *budget) atomsOf(pattern string) (atoms []atom, miss bool, err error) {
+	b.cmu.Lock()
+	atoms, ok := b.globs[pattern]
+	b.cmu.Unlock()
+	if ok {
+		return atoms, false, nil
+	}
+	if atoms, err = compileGlob(pattern); err != nil {
+		return nil, false, err
+	}
+	b.cmu.Lock()
+	b.globs[pattern] = atoms
+	b.cmu.Unlock()
+	return atoms, true, nil
+}
+
+// forFilter is the budget of ONE filter call: a meter of its own, sized from
+// what the call was given (filterK x (pattern bytes + subject bytes x pattern
+// weight)), so that every legitimate input fits by construction, an attacker
+// buys work only linear in the bytes sent, and nothing is taken from the
+// plan's meter: whoever picks the changed files cannot starve the workflow.
+// A pattern that does not compile is an error, never a "no match".
+func (b *budget) forFilter(patterns, subjects []string) (*budget, error) {
+	var weight, pbytes, cells int64
+	for _, p := range patterns {
+		p = strings.TrimPrefix(p, "!")
+		atoms, _, err := b.atomsOf(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range atoms {
+			weight += int64(a.weight())
+		}
+		pbytes += int64(len(p)) + 1
+	}
+	for _, s := range subjects {
+		cells += int64(min(len(s), MaxSubject)) + 1 // a longer subject is refused, not matched
+	}
+	need := filterK*(pbytes+weight*cells+int64(len(patterns))*int64(len(subjects))) + 1024
+	if need < 0 || need > math.MaxInt { // wrapped, or more than this platform counts
+		return nil, errPlanBudget
+	}
+	v := *b
+	v.c = &counter{}
+	v.lim.MaxWork = int(need)
+	return &v, nil
+}
+
+// glob matches under the budget: each pattern is compiled once, and a match
+// is charged what it computes, class ranges included.
 func (b *budget) glob(pattern, s string) (bool, error) {
 	if len(s) > MaxSubject {
 		return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
 	}
-	atoms, ok := b.globs[pattern]
-	if !ok {
+	atoms, miss, err := b.atomsOf(pattern)
+	if err != nil {
+		return false, err
+	}
+	if miss {
 		b.charge(len(pattern) + 1)
-		var err error
-		if atoms, err = compileGlob(pattern); err != nil {
-			return false, err
-		}
-		b.globs[pattern] = atoms
 	}
 	weight := 0
 	for _, a := range atoms {
@@ -196,7 +258,13 @@ func (p *Plan) Filter(patterns []string, s string) (ok bool, err error) {
 		}
 	}()
 	defer guard(&err)
-	return p.b.filter(patterns, s)
+	b, cancel := p.b.view()
+	defer cancel()
+	fb, err := b.forFilter(patterns, []string{s})
+	if err != nil {
+		return false, err
+	}
+	return fb.filter(patterns, s)
 }
 
 func (m *budget) filter(patterns []string, s string) (bool, error) {

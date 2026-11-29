@@ -36,15 +36,15 @@ func TestRound6ConditionIsParsedOnce(t *testing.T) {
 	if _, err := b.condition("github.ref == 'x'"); err != nil {
 		t.Fatal(err)
 	}
-	first := b.used
+	first := b.c.used
 	if first == 0 {
 		t.Fatal("the parse was not charged")
 	}
 	if _, err := b.condition("github.ref == 'x'"); err != nil {
 		t.Fatal(err)
 	}
-	if b.used != first {
-		t.Errorf("a second use was charged %d", b.used-first)
+	if b.c.used != first {
+		t.Errorf("a second use was charged %d", b.c.used-first)
 	}
 	// a condition that does not parse is an error, and is not remembered as one
 	if t1, err := b.condition("1 +"); err == nil || t1 != nil {
@@ -64,13 +64,13 @@ func TestRound6ConditionIsParsedOnce(t *testing.T) {
 func TestRound6MaskCharges(t *testing.T) {
 	// no masks: nothing is scanned, a unit is charged
 	b := tb()
-	if got := b.mask("abc"); got != "abc" || b.used != 1 {
-		t.Errorf("%q used %d", got, b.used)
+	if got := b.mask("abc"); got != "abc" || b.c.used != 1 {
+		t.Errorf("%q used %d", got, b.c.used)
 	}
 	// masks: the scan is charged by the text
 	b = New(&workflow.Workflow{}, Options{Mask: []string{"x"}}).b
-	if got := b.mask("abc"); got != "abc" || b.used != 4 {
-		t.Errorf("%q used %d", got, b.used)
+	if got := b.mask("abc"); got != "abc" || b.c.used != 3*maskWeight+1 {
+		t.Errorf("%q used %d", got, b.c.used)
 	}
 	if got := b.mask("axc"); got != "a***c" {
 		t.Errorf("%q", got)
@@ -128,14 +128,14 @@ func TestRound6ShouldRunAtTheLastUnit(t *testing.T) {
 	p := New(w, Options{})
 	j := &Job{ID: "z", If: "true", plan: p}
 	// exactly what ShouldRun charges before it evaluates: needs, contexts, the parse
-	p.b.lim.MaxWork = p.b.used + (0 + 0 + 0 + 1) + (len("true") + 1)
+	p.b.lim.MaxWork = p.b.c.used + (0 + 0 + 0 + 1) + (len("true") + 1)
 	if ok, err := j.ShouldRun(nil, nil); ok || !errors.Is(err, ErrBudget) {
 		t.Errorf("%v %v: a spent budget evaluated a condition", ok, err)
 	}
 	// one unit more and it runs
 	p = New(w, Options{})
 	j = &Job{ID: "z", If: "true", plan: p}
-	p.b.lim.MaxWork = p.b.used + 7
+	p.b.lim.MaxWork = p.b.c.used + 7
 	if ok, err := j.ShouldRun(nil, nil); err != nil && !errors.Is(err, ErrBudget) {
 		t.Errorf("%v %v", ok, err)
 	}
@@ -144,10 +144,10 @@ func TestRound6ShouldRunAtTheLastUnit(t *testing.T) {
 	for extra := 1; extra < 40; extra++ {
 		p = New(w, Options{})
 		j = &Job{ID: "z", If: "'a' == 'a' && 'b' == 'b' && contains('abc', 'b')", plan: p}
-		p.b.lim.MaxWork = p.b.used + extra
+		p.b.lim.MaxWork = p.b.c.used + extra
 		_, _ = j.ShouldRun(nil, nil)
-		if p.b.used > p.b.lim.MaxWork {
-			t.Fatalf("budget %d: %d units spent", p.b.lim.MaxWork, p.b.used)
+		if p.b.c.used > p.b.lim.MaxWork {
+			t.Fatalf("budget %d: %d units spent", p.b.lim.MaxWork, p.b.c.used)
 		}
 	}
 	// a job no plan made says so

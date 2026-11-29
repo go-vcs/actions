@@ -1,10 +1,13 @@
 package plan
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-vcs/actions/expr"
 	"github.com/go-vcs/actions/workflow"
@@ -14,16 +17,39 @@ import (
 type Limits struct {
 	MaxMatrix int // combinations per job (GitHub: 256)
 	MaxJobs   int // job instances per plan
-	// MaxWork is the work of the WHOLE plan (default 16M units): template
-	// parses, evaluations, strings built and values copied, however many jobs,
-	// labels and combinations multiply them.
+	// MaxWork is the work of the WHOLE plan: template parses, evaluations,
+	// strings built and values copied, however many jobs, labels and
+	// combinations multiply them.
+	//
+	// Zero (the default) sizes it FROM THE WORKFLOW: WorkBase + WorkPerByte per
+	// byte of its text (Workflow.Size). A workflow the planner can read is then
+	// always plannable, and an attacker buys work only in proportion to what the
+	// workflow already costs the author to write. Trigger filters are not drawn
+	// from it: each filter call has a meter sized from its own input.
 	MaxWork int
+	// MaxRetained bounds the bytes an accepted plan keeps (default 64 MiB).
+	MaxRetained int
+	// Timeout is the wall-clock deadline of one call into the plan (default
+	// 30 s), a second line of defence behind the work budget.
+	Timeout time.Duration
 	Expr    expr.Limits
 }
+
+const (
+	// WorkBase and WorkPerByte size the default work budget of a plan.
+	WorkBase    = 1 << 22
+	WorkPerByte = 1 << 10
+)
 
 func (l Limits) withDefaults() Limits {
 	if l.MaxWork <= 0 {
 		l.MaxWork = 1 << 24
+	}
+	if l.MaxRetained <= 0 {
+		l.MaxRetained = 64 << 20
+	}
+	if l.Timeout <= 0 {
+		l.Timeout = 30 * time.Second
 	}
 	if l.MaxMatrix <= 0 {
 		l.MaxMatrix = 256
@@ -44,6 +70,9 @@ type Options struct {
 	// planner evaluates has them replaced by ***, as the Actions log does.
 	Mask   []string
 	Limits Limits
+	// Context cancels every call into the plan (default Background); each call
+	// also carries Limits.Timeout.
+	Context context.Context
 }
 
 const masked = "***"
@@ -107,8 +136,20 @@ type Plan struct {
 // New is a plan with no job yet, holding the budget of the workflow: call
 // Matches, Resolve and Expand on it.
 func New(w *workflow.Workflow, opt Options) *Plan {
-	b := newBudget(opt)
+	bo := opt
+	if bo.Limits.MaxWork <= 0 && w != nil && w.Size > 0 {
+		bo.Limits.MaxWork = workFor(w.Size)
+	}
+	b := newBudget(bo)
 	return &Plan{w: w, opt: opt, b: b}
+}
+
+// workFor is the default work budget of a workflow of size bytes.
+func workFor(size int) int {
+	if size > (math.MaxInt-WorkBase)/WorkPerByte {
+		return math.MaxInt
+	}
+	return WorkBase + WorkPerByte*size
 }
 
 // Build plans every job of the workflow: New, then Resolve.
@@ -124,7 +165,9 @@ func Build(w *workflow.Workflow, opt Options) (*Plan, error) {
 // plan's budget.
 func (p *Plan) Resolve() (err error) {
 	defer guard(&err)
-	w, b := p.w, p.b
+	w := p.w
+	b, cancel := p.b.view()
+	defer cancel()
 	level, err := levels(w)
 	if err != nil {
 		return err
@@ -132,7 +175,7 @@ func (p *Plan) Resolve() (err error) {
 	p.Workflow = b.mask(w.Name)
 	p.Jobs = nil
 	for _, id := range orderByLevel(w, level) {
-		jobs, err := p.expand(id, p.opt)
+		jobs, err := p.expand(b, id, p.opt)
 		if err != nil {
 			p.Jobs = nil
 			return err
@@ -219,7 +262,9 @@ func orderByLevel(w *workflow.Workflow, level map[string]int) []string {
 // plan's own (the secrets one is never read), and the work is the plan's.
 func (p *Plan) Expand(id string, contexts map[string]any) (jobs []*Job, err error) {
 	defer guard(&err)
-	p.b.charge(len(p.opt.Contexts) + len(contexts) + 1)
+	b, cancel := p.b.view()
+	defer cancel()
+	b.charge(len(p.opt.Contexts) + len(contexts) + 1)
 	opt := p.opt
 	merged := make(map[string]any, len(opt.Contexts)+len(contexts))
 	for k, v := range opt.Contexts {
@@ -229,13 +274,13 @@ func (p *Plan) Expand(id string, contexts map[string]any) (jobs []*Job, err erro
 		merged[k] = v
 	}
 	opt.Contexts = merged
-	return p.expand(id, opt)
+	return p.expand(b, id, opt)
 }
 
-// expand plans one job under the plan's budget.
-func (p *Plan) expand(id string, opt Options) (jobs []*Job, err error) {
+// expand plans one job under the budget b (the plan's, as seen by one call).
+func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error) {
 	defer guard(&err)
-	w, b := p.w, p.b
+	w := p.w
 	src := w.Jobs[id]
 	if src == nil {
 		return nil, fmt.Errorf("unknown job %q", id)
@@ -300,11 +345,13 @@ func (p *Plan) expand(id string, opt Options) (jobs []*Job, err error) {
 		ctx["strategy"] = map[string]any{
 			"fail-fast": failFast, "job-index": float64(i), "job-total": float64(len(combos)), "max-parallel": float64(maxParallel),
 		}
-		needsCost := 1
+		// what the job instance keeps: its struct, a copy of its needs (a string
+		// header and the bytes of each), the contexts' share
+		kept := 512
 		for _, n := range src.Needs {
-			needsCost += len(n) + 1
+			kept += len(n) + 16
 		}
-		b.charge(needsCost)
+		b.retain(kept)
 		j := &Job{
 			ID: id, Key: id, Needs: append([]string(nil), src.Needs...), If: src.If, Index: i, Total: len(combos),
 			FailFast: failFast, MaxParallel: maxParallel, RunsOnGroup: b.mask(src.RunsOnGroup), Source: src, plan: p,
@@ -503,7 +550,8 @@ func (j *Job) ShouldRun(results map[string]Result, contexts map[string]any) (ok 
 	if j.plan == nil {
 		return false, fmt.Errorf("job %q: not made by a plan: it has no work budget", j.ID)
 	}
-	b := j.plan.b
+	b, cancel := j.plan.b.view()
+	defer cancel()
 	rs := make([]Result, len(j.Needs))
 	for i, n := range j.Needs {
 		r, ok := results[n]
@@ -526,7 +574,7 @@ func (j *Job) ShouldRun(results map[string]Result, contexts map[string]any) (ok 
 	env := b.env(ctx)
 	env.Status = needsStatus{rs}
 	res, err := t.EvalCondition(env)
-	b.settled()
+	b.settle(env)
 	if err != nil {
 		return false, b.wrap(fmt.Sprintf("job %q: if: ", j.ID), err)
 	}

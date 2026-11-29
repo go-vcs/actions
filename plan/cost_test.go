@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,26 +28,40 @@ const (
 	allocPerUnit = 256       // per charged unit: K (measured <= 77 on small plans, < 4 on large ones)
 
 	nsFixed   = 50 * time.Millisecond // scheduling and GC noise, a loaded runner
-	nsPerUnit = 1000                  // ns per charged unit: K' (measured <= 101 on small plans, < 25 on large ones)
+	nsPerUnit = 100                   // ns per charged unit on a small scenario (set-up dominates; measured worst 25.6)
+	// a bulk scenario (>= bulkUnits charged units) has no set-up left: the ns
+	// per unit IS the ratio of work done to work charged. Measured worst: see
+	// TestCostPerChargedUnit -v; the bound is about 4x that.
+	bulkUnits     = 1 << 20
+	nsPerUnitBulk = 8 // measured worst 2.3 (long mask), 0.8 (double star), 0.4 (class atoms)
 )
 
 type planCost struct {
 	ns    time.Duration
 	alloc uint64
 	used  int
+	err   error // the first refusal of any call: a scenario must be ACCEPTED
 }
 
 // run does what a caller does with one workflow and one event, all of it on the
 // plan's budget: New, Matches, Resolve, Expand and ShouldRun of every job.
-func run(w *workflow.Workflow, ev Event, opt Options) (used int) {
+func run(w *workflow.Workflow, ev Event, opt Options) (used int, err error) {
 	p := New(w, opt)
-	_, _ = p.Matches(ev)
-	_ = p.Resolve()
-	for _, j := range p.Jobs {
-		_, _ = p.Expand(j.ID, nil)
-		_, _ = j.ShouldRun(map[string]Result{}, nil)
+	keep := func(e error) {
+		if e != nil && err == nil {
+			err = e
+		}
 	}
-	return p.b.used
+	_, e := p.Matches(ev)
+	keep(e)
+	keep(p.Resolve())
+	for _, j := range p.Jobs {
+		_, e := p.Expand(j.ID, nil)
+		keep(e)
+		_, e = j.ShouldRun(map[string]Result{}, nil)
+		keep(e)
+	}
+	return p.b.spent(), err
 }
 
 // measure returns the cost of run. Time is the best of three runs, so a
@@ -57,23 +72,33 @@ func measureRun(w *workflow.Workflow, ev Event, opt Options) planCost {
 		var m0, m1 runtime.MemStats
 		runtime.ReadMemStats(&m0)
 		start := time.Now()
-		used := run(w, ev, opt)
+		used, err := run(w, ev, opt)
 		d := time.Since(start)
 		runtime.ReadMemStats(&m1)
 		if d < c.ns {
 			c.ns = d
 		}
 		c.used = used
+		c.err = err
 		c.alloc = m1.TotalAlloc - m0.TotalAlloc
 	}
 	return c
 }
 
+// over reports how the cost exceeds what was charged, or "". A refused scenario
+// is reported too: a detector that skips what it cannot run proves nothing.
 func (c planCost) over() string {
+	if c.err != nil {
+		return fmt.Sprintf("the scenario was refused: %v", c.err)
+	}
 	if max := uint64(allocFixed + allocPerUnit*c.used); c.alloc > max {
 		return fmt.Sprintf("%d bytes allocated for %d units (bound %d)", c.alloc, c.used, max)
 	}
-	if max := nsFixed + time.Duration(nsPerUnit*c.used); c.ns > max {
+	per, fixed := nsPerUnit, nsFixed
+	if c.used >= bulkUnits { // a bulk scenario: the fixed costs are gone, the ratio is the measure
+		per, fixed = nsPerUnitBulk, nsFixed/5
+	}
+	if max := fixed + time.Duration(per*c.used); c.ns > max {
 		return fmt.Sprintf("%v for %d units (bound %v)", c.ns, c.used, max)
 	}
 	return ""
@@ -107,13 +132,14 @@ func hostileScenarios() map[string]scenario {
 		return Event{Name: "push", Ref: "refs/heads/main", Files: files}
 	}
 	class := "[" + strings.Repeat("abcdefghij", 10) + "]"
-	files := make([]string, MaxFiles)
+	files := make([]string, 150)
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
+	// every scenario is ACCEPTED and its work really done, never refused: a
+	// refused one would be skipped by the ratio and prove nothing
 	m["class atoms"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files), Options{}}
-	// the same, within the budget: the work is really done, not refused
-	m["class atoms 150"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:150]), Options{}}
+	m["class atoms 40"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:40]), Options{}}
 	m["double star"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat("**/a", 12) + "']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files), Options{}}
 	big := strings.Repeat("v", 1200)
 	var sb strings.Builder
@@ -136,8 +162,14 @@ func TestCostPerChargedUnit(t *testing.T) {
 	check := func(group string, all map[string]scenario) {
 		for name, s := range all {
 			w, err := workflow.Parse([]byte(s.src), workflow.DefaultLimits())
-			if err != nil { // a seed made for other limits: the parser refused it
-				t.Logf("%s %q: %v", group, name, err)
+			if err != nil {
+				// only a seed invalid BY CONSTRUCTION may be refused by the parser:
+				// anchors.yml holds a self-referencing alias (&v [1, 2, *v]) and has
+				// no plan to measure. Any other refusal is a failure.
+				if name == "anchors.yml" && strings.Contains(err.Error(), "nested deeper") {
+					continue
+				}
+				t.Errorf("%s %q: the parser refused the scenario: %v", group, name, err)
 				continue
 			}
 			c := measureRun(w, s.ev, s.opt)
@@ -168,7 +200,11 @@ func FuzzCost(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if o := measureRun(w, ev, Options{Mask: []string{"a", "sekret"}}).over(); o != "" {
+		c := measureRun(w, ev, Options{Mask: []string{"a", "sekret"}})
+		if c.err != nil && !errors.Is(c.err, ErrBudget) {
+			c.err = nil // an invalid generated workflow (bad if:, matrix) is refused for its own reasons
+		}
+		if o := c.over(); o != "" {
 			t.Fatalf("work is done that is not charged: %s", o)
 		}
 	})

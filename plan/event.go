@@ -43,11 +43,27 @@ func (p *Plan) Matches(ev Event) (ok bool, err error) {
 		}
 	}()
 	defer guard(&err)
-	return p.matches(ev)
+	b, cancel := p.b.view()
+	defer cancel()
+	return p.matches(b, ev)
 }
 
-func (p *Plan) matches(ev Event) (bool, error) {
-	m := p.b
+// MaxEventBytes bounds the event payload a filter reads: the bytes of the
+// changed paths, refs and names together. A larger one is an error, so the
+// work a filter does is linear in a quantity the caller has already capped.
+const MaxEventBytes = 16 << 20
+
+func (p *Plan) matches(m *budget, ev Event) (bool, error) {
+	size := len(ev.Name) + len(ev.Ref) + len(ev.BaseRef) + len(ev.Action) + len(ev.Cron)
+	for _, f := range ev.Files {
+		size += len(f)
+		if size > MaxEventBytes {
+			return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
+		}
+	}
+	if size > MaxEventBytes {
+		return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
+	}
 	cfg, found := p.w.On[ev.Name]
 	if !found {
 		return false, nil
@@ -103,7 +119,11 @@ func (p *Plan) matches(ev Event) (bool, error) {
 	return pathsMatch(m, cfg, ev.Files)
 }
 
-func refFilter(m *budget, pos, ignore []string, ref string) (bool, error) {
+func refFilter(b *budget, pos, ignore []string, ref string) (bool, error) {
+	m, err := b.forFilter(append(append([]string(nil), pos...), ignore...), []string{ref})
+	if err != nil {
+		return false, err
+	}
 	if len(pos) > 0 {
 		return m.filter(pos, ref)
 	}
@@ -122,9 +142,18 @@ func refFilter(m *budget, pos, ignore []string, ref string) (bool, error) {
 // pathsMatch: with paths, at least one changed file must pass the filter; with
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
-func pathsMatch(m *budget, cfg *workflow.Event, files []string) (bool, error) {
+func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 	if len(files) > MaxFiles {
 		return false, fmt.Errorf("more than %d changed files", MaxFiles)
+	}
+	patterns := cfg.Paths
+	if len(patterns) == 0 {
+		patterns = cfg.PathsIgnore
+	}
+	// the meter of this call: sized from the patterns and the paths it was given
+	m, err := b.forFilter(patterns, files)
+	if err != nil {
+		return false, err
 	}
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {

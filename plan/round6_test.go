@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,9 +58,9 @@ func TestRound6EveryEntryPointSpendsThePlansBudget(t *testing.T) {
 	p := New(w, Options{})
 	spent := func(what string, f func()) {
 		t.Helper()
-		before := p.b.used
+		before := p.b.spent()
 		f()
-		if p.b.used <= before {
+		if p.b.spent() <= before {
 			t.Errorf("%s spent nothing from the plan's budget", what)
 		}
 	}
@@ -83,7 +84,7 @@ func TestRound6ShouldRunIsBoundedByThePlan(t *testing.T) {
 	if err := p.Resolve(); err != nil {
 		t.Fatal(err)
 	}
-	p.b.lim.MaxWork = p.b.used + 400 // what is left for conditions
+	p.b.lim.MaxWork = p.b.c.used + 400 // what is left for conditions
 	refused := -1
 	within(t, 5*time.Second, "conditions of a spent plan", func() {
 		for i := 0; i < 100000; i++ {
@@ -116,15 +117,27 @@ func TestRound6MatchesNeverTrueWithAnError(t *testing.T) {
 			t.Errorf("MaxWork %d: true together with %v", work, err)
 		}
 	}
-	p := New(w, Options{Limits: Limits{MaxWork: 1}})
-	if ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}); ok || !errors.Is(err, ErrBudget) {
-		t.Errorf("%v %v", ok, err)
+	// an event over the byte cap is an error, never a silent false or true
+	p := New(w, Options{})
+	big := []string{strings.Repeat("a", MaxEventBytes/2), strings.Repeat("a", MaxEventBytes/2), "a"}
+	if ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: big}); ok || err == nil {
+		t.Errorf("oversized event: %v %v", ok, err)
 	}
-	// the same for the public filters
-	if ok, err := p.Glob("**", "a"); ok || err == nil {
+	// a cancelled context stops the filters with an error, never with false
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pc := New(w, Options{Context: ctx})
+	files := make([]string, 200)
+	for i := range files {
+		files[i] = strings.Repeat("a/", 500)
+	}
+	if ok, err := pc.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files}); ok || !errors.Is(err, context.Canceled) {
+		t.Errorf("Matches: %v %v", ok, err)
+	}
+	if ok, err := pc.Glob("**/b", strings.Repeat("a/", 500)); ok || !errors.Is(err, context.Canceled) {
 		t.Errorf("Glob: %v %v", ok, err)
 	}
-	if ok, err := p.Filter([]string{"**"}, "a"); ok || err == nil {
+	if ok, err := pc.Filter([]string{"**/b"}, strings.Repeat("a/", 500)); ok || !errors.Is(err, context.Canceled) {
 		t.Errorf("Filter: %v %v", ok, err)
 	}
 }
@@ -144,19 +157,25 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
 	p := New(w, Options{})
-	within(t, 3*time.Second, "3000 class matches", func() {
-		_, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
-		if !errors.Is(err, ErrBudget) {
-			t.Errorf("not refused: %v", err)
+	// the filter's budget is sized from what it was given (patterns and paths),
+	// so a legitimate push is never refused, whatever its size; the work done is
+	// what was charged, and the cost detector (cost_test.go) bounds the ratio
+	within(t, 30*time.Second, "3000 class matches", func() {
+		ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
+		if err != nil || ok {
+			t.Errorf("%v %v, want false and no error", ok, err)
+		}
+		if p.b.spent() < MaxFiles*MaxSubject {
+			t.Errorf("3000 class matches were charged only %d", p.b.spent())
 		}
 	})
 	// the charge is the work: one match is weight * cells
 	b := tb()
-	before := b.used
+	before := b.c.used
 	if _, err := b.glob(class, strings.Repeat("a", 1000)); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := b.used-before, (len(class)+1)+101*1001+1; got < want {
+	if got, want := b.c.used-before, (len(class)+1)+101*1001+1; got < want {
 		t.Errorf("a class match was charged %d, want at least %d", got, want)
 	}
 }
@@ -165,12 +184,12 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 func TestRound6SameIsChargedAndBounded(t *testing.T) {
 	b := tb()
 	long := strings.Repeat("x", 100000)
-	before := b.used
+	before := b.c.used
 	if !b.same(long, long+"") {
 		t.Fatal("equal strings differ")
 	}
-	if b.used-before < len(long) {
-		t.Errorf("comparing %d bytes was charged %d", len(long), b.used-before)
+	if b.c.used-before < len(long) {
+		t.Errorf("comparing %d bytes was charged %d", len(long), b.c.used-before)
 	}
 	deep := func(n int) any {
 		var v any = "x"
@@ -220,7 +239,7 @@ func TestRound6ExcludeIncludeAreChargedByBytes(t *testing.T) {
 	within(t, 3*time.Second, "excludes of 4 KB", func() {
 		err := p.Resolve()
 		if !errors.Is(err, ErrBudget) {
-			t.Errorf("not refused: %v (used %d)", err, p.b.used)
+			t.Errorf("not refused: %v (used %d)", err, p.b.c.used)
 		}
 	})
 }
@@ -321,8 +340,8 @@ func TestRound6MaskIsLinear(t *testing.T) {
 			t.Errorf("%d bytes left", len(got))
 		}
 	})
-	if b.used < len(text) {
-		t.Errorf("a scan of %d bytes was charged %d", len(text), b.used)
+	if b.c.used < len(text) {
+		t.Errorf("a scan of %d bytes was charged %d", len(text), b.c.used)
 	}
 	// the charge refuses a text the plan cannot afford, before scanning it
 	small := New(&workflow.Workflow{}, Options{Mask: []string{"a"}, Limits: Limits{MaxWork: 1000}}).b

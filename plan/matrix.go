@@ -67,7 +67,7 @@ func evalMatrix(m *workflow.Matrix, ev func(string) (any, error), b *budget) (*m
 			default:
 				a, ok := obj[k].([]any)
 				if !ok {
-					return nil, fmt.Errorf("matrix axis %q must be an array", k)
+					return nil, fmt.Errorf("matrix axis %s must be an array", b.q(k))
 				}
 				d.order = append(d.order, k)
 				d.axes[k] = a
@@ -83,7 +83,7 @@ func evalMatrix(m *workflow.Matrix, ev func(string) (any, error), b *budget) (*m
 			}
 			a, ok := v.([]any)
 			if !ok {
-				return nil, fmt.Errorf("matrix axis %q must be an array", k)
+				return nil, fmt.Errorf("matrix axis %s must be an array", b.q(k))
 			}
 			d.order = append(d.order, k)
 			d.axes[k] = a
@@ -214,7 +214,7 @@ func (d *matrixDef) expand(max int, b *budget) ([]Combo, error) {
 	for _, k := range d.order {
 		n := len(d.axes[k])
 		if n == 0 {
-			return nil, fmt.Errorf("matrix axis %q is empty", k)
+			return nil, fmt.Errorf("matrix axis %s is empty", b.q(k))
 		}
 		if total > max/n {
 			return nil, fmt.Errorf("matrix has more than %d combinations", max)

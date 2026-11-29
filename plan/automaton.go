@@ -1,6 +1,32 @@
 package plan
 
-import "strings"
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+// maskVariants adds, for each value, the forms an error text or a log line
+// spells it in once it has been QUOTED (Go) or ENCODED (JSON): a quote, a
+// backslash, a newline, a control byte or a non-ASCII rune becomes an escape,
+// and the raw value is no longer in the text. The quoted text of the raw value
+// is hidden at the source (budget.q); this is the second line.
+func maskVariants(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		out = append(out, v)
+		if v == "" {
+			continue
+		}
+		if q := strconv.Quote(v); q[1:len(q)-1] != v {
+			out = append(out, q[1:len(q)-1])
+		}
+		if j, err := json.Marshal(v); err == nil && string(j[1:len(j)-1]) != v {
+			out = append(out, string(j[1:len(j)-1]))
+		}
+	}
+	return out
+}
 
 // automaton finds every occurrence of every masked value in one pass over the
 // text (Aho-Corasick), so hiding the values of a log line costs O(len(text)
@@ -16,7 +42,7 @@ type automaton struct {
 // total length of the values, which the caller of the plan chose.
 func newAutomaton(values []string) *automaton {
 	a := &automaton{next: []map[byte]int32{nil}, fail: []int32{0}, longest: []int32{0}}
-	for _, v := range values {
+	for _, v := range maskVariants(values) {
 		if v == "" {
 			continue
 		}

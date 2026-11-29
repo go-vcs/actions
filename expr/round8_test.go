@@ -94,7 +94,7 @@ func TestRound8FlattenGatherIsChargedBeforeSorting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := mk(1 << 40)
+	env := mk(1 << 30)
 	ev := evaluator{env: env, lim: env.Limits.withDefaults()}
 	if _, err := ev.eval(node); err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -76,6 +77,23 @@ func TestRound6SortedChargesBeforeSorting(t *testing.T) {
 			t.Errorf("%d MiB allocated before the refusal", used)
 		}
 	})
+}
+
+// A byte count saturates: never wraps, never goes negative, on either side of
+// the top of an int.
+func TestRound6MulSaturates(t *testing.T) {
+	if got := mulSat(1<<20, 1<<30); uint64(got) != 1<<50 && got != math.MaxInt {
+		t.Errorf("1<<50: %d", got)
+	}
+	if got := mulSat(1<<40, 1<<40); got != math.MaxInt { // the 128-bit product's high word is set
+		t.Errorf("1<<80: %d", got)
+	}
+	if got := mulSat(math.MaxUint64, 1); got != math.MaxInt { // no high word, but over an int
+		t.Errorf("MaxUint64: %d", got)
+	}
+	if got := mulSat(3, 7); got != 21 {
+		t.Errorf("3*7: %d", got)
+	}
 }
 
 // The caps are the numbers the HashFiler documentation states.

@@ -82,7 +82,7 @@ func reserve(key any) (*tenantSlots, error) {
 		ts = &tenantSlots{}
 	}
 	if ts.abandoned >= maxAbandoned || ts.inflight >= maxTenantInflight || inflight.Load() >= maxInflight {
-		return nil, errSaturated
+		return &tenantSlots{}, errSaturated // never nil: a caller that ignored the refusal must not crash
 	}
 	if slots.m == nil {
 		slots.m = map[any]*tenantSlots{}
@@ -296,7 +296,12 @@ func typedBytes(rv reflect.Value) int {
 	if rv.Kind() == reflect.Map {
 		per += uint64(rv.Type().Key().Size())
 	}
-	hi, lo := bits.Mul64(uint64(rv.Len()), per)
+	return mulSat(uint64(rv.Len()), per)
+}
+
+// mulSat is n*per clamped to the top of an int, never wrapped.
+func mulSat(n, per uint64) int {
+	hi, lo := bits.Mul64(n, per)
 	if hi != 0 || lo > uint64(math.MaxInt) {
 		return math.MaxInt
 	}

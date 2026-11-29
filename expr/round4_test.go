@@ -52,14 +52,14 @@ func TestRound4TypedMapIsChargedByKeyBytes(t *testing.T) {
 		Contexts: map[string]any{"github": map[string]any{"m": m}},
 	}
 	within(t, "typed map", "github.m", env, 3*time.Second, 8)
-	// many keys: the count (100k) passes the budget (300k), the bytes (6.4M) do
-	// not, and the refusal must come before the map is converted (allocated)
+	// many keys: the entries (100k at 20 B) pass the budget (4M), the key bytes
+	// (6.4M) do not, and the refusal must come before the map is converted
 	many := make(map[string]int32, 100000)
 	for i := 0; i < 100000; i++ {
 		many[strings.Repeat("k", 56)+fmt.Sprintf("%08d", i)] = 1
 	}
 	env = &Env{
-		Limits:   Limits{MaxWork: 300000, MaxTime: time.Hour},
+		Limits:   Limits{MaxWork: 4_000_000, MaxTime: time.Hour},
 		Contexts: map[string]any{"github": map[string]any{"m": many}},
 	}
 	within(t, "many keys", "github.m", env, 3*time.Second, 2)

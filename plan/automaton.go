@@ -18,14 +18,42 @@ func maskVariants(values []string) []string {
 		if v == "" {
 			continue
 		}
-		if q := strconv.Quote(v); q[1:len(q)-1] != v {
-			out = append(out, q[1:len(q)-1])
+		bases := []string{v}
+		// A value that is not UTF-8 comes back from toJSON and the encoders with
+		// each bad byte as U+FFFD: that text is a base of its own.
+		if r := replaceInvalid(v); r != v {
+			bases = append(bases, r)
+			out = append(out, r)
 		}
-		if j, err := json.Marshal(v); err == nil && string(j[1:len(j)-1]) != v {
-			out = append(out, string(j[1:len(j)-1]))
+		for _, b := range bases {
+			if q := strconv.Quote(b); q[1:len(q)-1] != b {
+				out = append(out, q[1:len(q)-1])
+			}
+			if j, err := json.Marshal(b); err == nil && string(j[1:len(j)-1]) != b {
+				out = append(out, string(j[1:len(j)-1]))
+			}
+			// the encoder that does not escape <, > and &
+			var sb strings.Builder
+			enc := json.NewEncoder(&sb)
+			enc.SetEscapeHTML(false)
+			if enc.Encode(b) == nil {
+				if j := strings.TrimSuffix(sb.String(), "\n"); len(j) >= 2 && j[1:len(j)-1] != b {
+					out = append(out, j[1:len(j)-1])
+				}
+			}
 		}
 	}
 	return out
+}
+
+// replaceInvalid replaces each invalid byte of s by U+FFFD, one for one (what a
+// range loop and the JSON encoder do; strings.ToValidUTF8 would merge a run).
+func replaceInvalid(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		sb.WriteRune(r)
+	}
+	return sb.String()
 }
 
 // automaton finds every occurrence of every masked value in one pass over the

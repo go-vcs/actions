@@ -172,8 +172,9 @@ jobs:
 	chk(Event{Name: "push", Ref: "refs/heads/main"}, true)
 	chk(Event{Name: "push", Ref: "refs/tags/v1"}, false) // only branches are filtered: tags do not run
 	big := make([]string, MaxFiles+1)
-	if _, err := Matches(w, Event{Name: "pull_request", Action: "opened", Files: big}); err == nil {
-		t.Error("file list bound not applied")
+	// above the 3,000 files GitHub documents, the filter is taken as matched
+	if ok, err := Matches(w, Event{Name: "pull_request", Action: "opened", Files: big}); err != nil || !ok {
+		t.Errorf("file list above the bound: %v %v, want the workflow to run", ok, err)
 	}
 }
 

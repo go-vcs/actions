@@ -33,10 +33,22 @@ var defaultTypes = map[string][]string{
 	"pull_request_target": {"opened", "synchronize", "reopened"},
 }
 
-// Matches reports whether the event triggers the workflow of the plan. Its
-// filters are charged to the plan's work budget, and a refusal is never a
-// match: the result is false whenever the error is not nil.
+// Matches reports whether the event triggers the workflow of the plan, with a
+// meter of its own for this one workflow. A caller that matches one event
+// against several workflows creates ONE EventMeter and calls MatchesIn, so that
+// the event, not each workflow, is what the work is counted for. A refusal is
+// never a match: the result is false whenever the error is not nil.
 func (p *Plan) Matches(ev Event) (ok bool, err error) {
+	m := NewEventMeter(ev, p)
+	defer m.Close()
+	return p.MatchesIn(m, ev)
+}
+
+// MatchesIn is Matches under the meter of the event: the filters of every
+// workflow matched through the same EventMeter draw from the same units and
+// stop at the same deadline. Exhausting it is an error, which a caller reads
+// as run-or-fail, never as no match.
+func (p *Plan) MatchesIn(m *EventMeter, ev Event) (ok bool, err error) {
 	defer func() {
 		if err != nil {
 			ok = false
@@ -45,7 +57,8 @@ func (p *Plan) Matches(ev Event) (ok bool, err error) {
 	defer guard(&err)
 	b, cancel := p.b.view()
 	defer cancel()
-	return p.matches(b, ev)
+	b.alive()
+	return p.matches(b.withMeter(m.m), ev)
 }
 
 // MaxEventBytes bounds the event payload a filter reads: the bytes of the
@@ -53,16 +66,21 @@ func (p *Plan) Matches(ev Event) (ok bool, err error) {
 // work a filter does is linear in a quantity the caller has already capped.
 const MaxEventBytes = 16 << 20
 
-func (p *Plan) matches(m *budget, ev Event) (bool, error) {
+// eventSize is the bytes of the event, stopping once it is over MaxEventBytes.
+func eventSize(ev Event) int {
 	size := len(ev.Name) + len(ev.Ref) + len(ev.BaseRef) + len(ev.Action) + len(ev.Cron)
-	if size > MaxEventBytes { // the fixed fields alone; the paths are checked as they are added
-		return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
-	}
 	for _, f := range ev.Files {
-		size += len(f)
 		if size > MaxEventBytes {
-			return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
+			break
 		}
+		size += len(f)
+	}
+	return size
+}
+
+func (p *Plan) matches(m *budget, ev Event) (bool, error) {
+	if eventSize(ev) > MaxEventBytes {
+		return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
 	}
 	cfg, found := p.w.On[ev.Name]
 	if !found {
@@ -119,16 +137,35 @@ func (p *Plan) matches(m *budget, ev Event) (bool, error) {
 	return pathsMatch(m, cfg, ev.Files)
 }
 
+// prepare compiles every pattern of a list, as the matches will spell it: a
+// list that has a pattern that does not compile is an error whichever pattern
+// would have decided, and the matches below cannot fail. trim is true for the
+// lists whose '!' marks a negation, false for the ignore lists, where a '!' is
+// a byte of the pattern.
+func (b *budget) prepare(patterns []string, trim bool) error {
+	for _, p := range patterns {
+		if trim {
+			p = strings.TrimPrefix(p, "!")
+		}
+		if _, err := b.cpatOf(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func refFilter(b *budget, pos, ignore []string, ref string) (bool, error) {
-	m, err := b.forFilter(append(append([]string(nil), pos...), ignore...), []string{ref})
-	if err != nil {
+	if err := b.prepare(pos, true); err != nil {
+		return false, err
+	}
+	if err := b.prepare(ignore, false); err != nil {
 		return false, err
 	}
 	if len(pos) > 0 {
-		return m.filter(pos, ref)
+		return b.filter(pos, ref)
 	}
 	for _, p := range ignore {
-		ok, err := m.glob(p, ref)
+		ok, err := b.glob(p, ref)
 		if err != nil {
 			return false, err
 		}
@@ -139,9 +176,9 @@ func refFilter(b *budget, pos, ignore []string, ref string) (bool, error) {
 	return true, nil
 }
 
-// must is the answer of a match whose patterns and subjects forFilter has
-// already compiled and measured, so that it cannot fail; if it ever does, the
-// plan stops with that error (guard returns it), never with a "no match".
+// must is the answer of a match whose patterns and subjects have already been
+// compiled and measured, so that it cannot fail; if it ever does, the plan
+// stops with that error (guard returns it), never with a "no match".
 func must(ok bool, err error) bool {
 	if err != nil {
 		panic(stop{err})
@@ -152,9 +189,15 @@ func must(ok bool, err error) bool {
 // pathsMatch: with paths, at least one changed file must pass the filter; with
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
+//
+// GitHub documents that a diff of more than 3,000 files is cut at 3,000 and
+// that the workflow then does not run if what the filter matches is not in the
+// first 3,000 (workflow-syntax, on.<push|pull_request>.paths). Skipping on a
+// list we were handed whole would be a silent skip, so above MaxFiles the
+// filter is taken as matched, without being matched: the workflow runs.
 func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 	if len(files) > MaxFiles {
-		return false, fmt.Errorf("more than %d changed files", MaxFiles)
+		return true, nil
 	}
 	// every name is checked before any is matched, so the answer does not depend
 	// on the order of the changed files: [match, long] and [long, match] are both
@@ -164,25 +207,22 @@ func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 			return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
 		}
 	}
-	patterns := cfg.Paths
-	if len(patterns) == 0 {
-		patterns = cfg.PathsIgnore
+	if err := b.prepare(cfg.Paths, true); err != nil {
+		return false, err
 	}
-	// the meter of this call: sized from the patterns and the paths it was given
-	m, err := b.forFilter(patterns, files)
-	if err != nil {
+	if err := b.prepare(cfg.PathsIgnore, false); err != nil {
 		return false, err
 	}
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {
-			if must(m.filter(cfg.Paths, f)) {
+			if must(b.filter(cfg.Paths, f)) {
 				return true, nil
 			}
 			continue
 		}
 		escapes := true
 		for _, p := range cfg.PathsIgnore {
-			if must(m.glob(p, f)) {
+			if must(b.glob(p, f)) {
 				escapes = false
 				break
 			}

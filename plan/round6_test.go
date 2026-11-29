@@ -152,32 +152,29 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 	if got := (atom{kind: 'c', set: make([]byte, 200)}).weight(); got != 101 {
 		t.Errorf("a class of 100 ranges weighs %d", got)
 	}
-	pat := strings.Repeat(class, 9) + "z"
+	pat := strings.Repeat(class+"+", 9) + "[z]+" // no name of 'a's matches
 	w := parse(t, "on:\n  push:\n    paths: ['"+pat+"']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
-	files := make([]string, 100) // what the filter ceiling serves of this pattern
+	files := make([]string, 100)
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
 	p := New(w, Options{})
-	// the filter's budget is sized from what it was given (patterns and paths);
-	// the work done is what was charged, and the cost detector (cost_test.go)
-	// bounds the ratio
+	// a class under a repetition is matched by the table, nine rows of 101
+	// tests a byte: 909 units a byte is far over the 256 an event is given, so
+	// the push is refused with an error, quickly, never matched in full
 	within(t, 30*time.Second, "100 class matches", func() {
 		ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
-		if err != nil || ok {
-			t.Errorf("%v %v, want false and no error", ok, err)
-		}
-		if p.b.spent() < len(files)*MaxSubject {
-			t.Errorf("100 class matches were charged only %d", p.b.spent())
+		if ok || !errors.Is(err, ErrBudget) {
+			t.Errorf("%v %v, want false and a budget error", ok, err)
 		}
 	})
 	// the charge is the work: one match is weight * cells
 	b := tb()
 	before := b.c.used
-	if _, err := b.glob(class, strings.Repeat("a", 1000)); err != nil {
+	if _, err := b.glob(class+"+", strings.Repeat("a", 1000)); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := b.c.used-before, (len(class)+1)+101*1001+1; got < want {
+	if got, want := b.c.used-before, (len(class)+2)+101*1001; got < want {
 		t.Errorf("a class match was charged %d, want at least %d", got, want)
 	}
 }

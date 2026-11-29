@@ -63,7 +63,8 @@ type budget struct {
 	cmu   *sync.Mutex   // guards tmpl, cond and globs
 	tmpl  map[string]*expr.Template
 	cond  map[string]*expr.Template // parsed if: conditions
-	globs map[string][]atom         // compiled path and ref patterns
+	globs map[string]*cpat          // compiled path and ref patterns
+	fm    *meter                    // the meter of the event a filter call belongs to; nil: the plan's own
 	ac    *automaton                // the values to hide, one scan finds them all
 	ctx   context.Context           // the deadline: a second line of defence behind the budget
 	ticks *atomic.Uint32
@@ -84,7 +85,7 @@ func newBudget(opt Options) *budget {
 		cmu:   new(sync.Mutex),
 		tmpl:  map[string]*expr.Template{},
 		cond:  map[string]*expr.Template{},
-		globs: map[string][]atom{},
+		globs: map[string]*cpat{},
 		ac:    newAutomaton(opt.Mask),
 		ctx:   ctx,
 		ticks: new(atomic.Uint32),

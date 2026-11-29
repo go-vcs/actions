@@ -6,9 +6,11 @@
 package plan
 
 import (
+	"context"
 	"fmt"
-	"math"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // Bounds on glob matching. A pattern or a subject over them is an error, not
@@ -105,148 +107,173 @@ func compileGlob(p string) ([]atom, error) {
 	return out, nil
 }
 
-// Glob reports whether s matches the pattern, with the GitHub filter syntax:
-// * any run of characters except '/', ** any run, ? zero or one of the
-// preceding character, + one or more of it, [a-z] a class, \ an escape. The
-// match is linear in len(pattern)*len(s), and every cell is charged to the
-// work budget of the plan.
-func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
-	defer func() {
-		if err != nil {
-			ok = false
+// cpat is a compiled pattern. Matching it costs what it examines:
+//
+//  1. a length check, then the literal PREFIX and SUFFIX (the bytes before the
+//     first and after the last atom that is not a plain literal) are compared:
+//     almost every name that does not match is refused here, after a few bytes;
+//  2. what is left (the middle) is matched against the middle of the name by
+//     Cox's star-backtracking loop, one restart point per star, which is
+//     O(len(name) x len(middle)) in the worst case and linear on ordinary
+//     patterns, or, when the middle holds a '?' or '+' repetition (which a
+//     single restart cannot serve), by the row-by-row table.
+type cpat struct {
+	atoms  []atom
+	prefix string
+	suffix string
+	mid    []atom
+	cox    bool  // mid has no repetition: the star loop is exact
+	midMin int   // bytes the middle needs at least
+	one    bool  // mid has a '*' (which does not take a '/')
+	fixed  bool  // mid has neither a star nor a repetition: it needs exactly len(mid) bytes
+	weight int64 // table cost of one cell row of the middle (fallback only)
+}
+
+func newCpat(atoms []atom) *cpat {
+	c := &cpat{atoms: atoms}
+	i := 0
+	var sb strings.Builder
+	for i < len(atoms) && atoms[i].kind == 'l' && atoms[i].rep == 0 {
+		sb.WriteByte(atoms[i].lit)
+		i++
+	}
+	c.prefix = sb.String()
+	j := len(atoms)
+	for j > i && atoms[j-1].kind == 'l' && atoms[j-1].rep == 0 {
+		j--
+	}
+	var tail strings.Builder
+	for k := j; k < len(atoms); k++ {
+		tail.WriteByte(atoms[k].lit)
+	}
+	c.suffix = tail.String()
+	c.mid = atoms[i:j]
+	c.cox, c.fixed = true, true
+	var one, any bool // a '*' (no '/'), a '**'
+	for _, a := range c.mid {
+		switch {
+		case a.kind == '*' || a.kind == 'S':
+			c.fixed = false
+			one, any = one || a.kind == '*', any || a.kind == 'S'
+		case a.rep == '?':
+			c.cox, c.fixed = false, false
+		case a.rep == '+':
+			c.cox, c.fixed = false, false
+			c.midMin++
+		default:
+			c.midMin++
 		}
-	}()
-	defer guard(&err)
-	b, cancel := p.b.view()
-	defer cancel()
-	fb, err := b.forFilter([]string{pattern}, []string{s})
-	if err != nil {
-		return false, err
+		c.weight += int64(a.weight())
 	}
-	return fb.glob(pattern, s)
+	// With both kinds of star, a restart at a '*' (which may not take a '/') can
+	// no longer give back to the '**' before it what the leftmost match of the
+	// text between them took ("**/*.go" against "a/b/c.go"): the table decides.
+	if one && any {
+		c.cox = false
+	}
+	c.one = one
+	return c
 }
 
-// filterK is the slack of a filter call's meter over the work its input
-// determines: the match table of every (pattern, subject) pair is exactly
-// weight x (len+1) cells, so the meter holds twice that and a regression that
-// does more than the table says is refused.
-const filterK = 2
+// floor is the least a match is charged: a quarter of an atom, so a name that
+// is refused at its first byte still pays for the call and for the pattern it
+// was set against.
+func (c *cpat) floor() int64 { return int64(len(c.atoms)/4) + 1 }
 
-// countLimit is the largest count this platform holds; a variable so a test can
-// lower it to reach the refusal that real inputs would need gigabytes for.
-var countLimit int64 = math.MaxInt
-
-// maxFilterWork is the absolute ceiling of one filter call's meter, whatever
-// the input: about a second of work. The meter is proportional to the input,
-// and a small workflow multiplies it (1000 aliases of a 1 KB pattern against
-// a 4 KB name cost 4.2e9 units); a call that needs more is refused up front,
-// with an error, which a caller reads as "run or fail", never as "no match".
-const maxFilterWork = 1 << 30
-
-// atomsOf is the compiled form of pattern, compiled once per plan; miss tells
-// the caller it paid for the compile. The compile is not charged here: it is
-// linear in len(pattern) <= MaxPattern, and every caller adds it to its meter.
-func (b *budget) atomsOf(pattern string) (atoms []atom, miss bool, err error) {
-	b.cmu.Lock()
-	atoms, ok := b.globs[pattern]
-	b.cmu.Unlock()
-	if ok {
-		return atoms, false, nil
+// match reports whether s matches, and the units it cost: the bytes it
+// examined, never less than floor. It stops, with over set, as soon as it has
+// examined more than limit.
+func (c *cpat) match(s string, limit int64) (ok bool, units int64, over bool) {
+	n := len(s)
+	fl := c.floor()
+	ex := int64(1)
+	done := func(ok bool) (bool, int64, bool) { return ok, max(ex, fl), false }
+	need := len(c.prefix) + len(c.suffix) + c.midMin
+	if n < need || (c.fixed && n != need) {
+		return done(false)
 	}
-	if atoms, err = compileGlob(pattern); err != nil {
-		return nil, false, err
-	}
-	b.cmu.Lock()
-	b.globs[pattern] = atoms
-	b.cmu.Unlock()
-	return atoms, true, nil
-}
-
-// forFilter is the budget of ONE filter call: a meter of its own, sized from
-// what the call was given (filterK x (pattern bytes + subject bytes x pattern
-// weight)), so that every legitimate input fits by construction, an attacker
-// buys work only linear in the bytes sent, and nothing is taken from the
-// plan's meter: whoever picks the changed files cannot starve the workflow.
-// A pattern that does not compile is an error, never a "no match".
-func (b *budget) forFilter(patterns, subjects []string) (*budget, error) {
-	var weight, pbytes, cells int64
-	for _, p := range patterns {
-		p = strings.TrimPrefix(p, "!")
-		atoms, _, err := b.atomsOf(p)
-		if err != nil {
-			return nil, err
+	for i := 0; i < len(c.prefix); i++ {
+		ex++
+		if s[i] != c.prefix[i] {
+			return done(false)
 		}
-		for _, a := range atoms {
-			weight += int64(a.weight())
+	}
+	for i := 0; i < len(c.suffix); i++ {
+		ex++
+		if s[n-1-i] != c.suffix[len(c.suffix)-1-i] {
+			return done(false)
 		}
-		pbytes += int64(len(p)) + 1
 	}
-	for _, s := range subjects {
-		cells += int64(min(len(s), MaxSubject)) + 1 // a longer subject is refused, not matched
+	mid := s[len(c.prefix) : n-len(c.suffix)]
+	// A '*' may not take a '/': the leftmost match of the text after it then no
+	// longer leaves the most to be matched ("*b[!a]*" against "bb/", where the
+	// class takes the '/'), so a name with a '/' goes to the table.
+	if c.cox && (!c.one || strings.IndexByte(mid, '/') < 0) {
+		ok, steps, over := coxMatch(c.mid, mid, max(limit-ex, 0))
+		ex += steps
+		return ok, max(ex, fl), over
 	}
-	need, ok := filterNeed(pbytes, weight, cells, int64(len(patterns))*int64(len(subjects)), min(countLimit, maxFilterWork))
-	if !ok {
-		return nil, errPlanBudget
+	cells := int64(len(mid)) + 1
+	cost := c.weight * cells // at most 1024 x 513 x 4097
+	if cost > limit-ex {
+		return false, ex, true
 	}
-	v := *b
-	v.c = &counter{}
-	v.lim.MaxWork = need
-	return &v, nil
+	return tableMatch(c.mid, mid), max(ex+cost, fl), false
 }
 
-// filterNeed is the meter of a filter call: filterK x (pattern bytes + weight
-// x subject cells + pairs) + 1024; false when it wrapped or is more than maxInt,
-// what this platform counts.
-func filterNeed(pbytes, weight, cells, pairs, maxInt int64) (int, bool) {
-	if pbytes < 0 || weight < 0 || cells < 0 || pairs < 0 {
-		return 0, false
+// coxMatch is the star-backtracking loop of Russ Cox, "Glob Matching Can Be
+// Simple And Fast Too": one restart point, the latest star, because a later
+// match of what follows a star can only leave more of the name for what comes
+// after it. A star that is '*' may not take a '/', so the restart that would
+// give it one fails the match, which is exact for the same reason: the
+// leftmost match of the text between two stars leaves the most. It is used
+// only for a middle with ONE kind of star and no '?' or '+': with both kinds a
+// '*' that cannot cross a '/' cannot give back to an earlier '**', and the
+// table answers. TestRound11MatcherEqualsTable holds it equal to the table.
+// steps counts the iterations; the loop stops, with over, past limit.
+func coxMatch(atoms []atom, s string, limit int64) (ok bool, steps int64, over bool) {
+	px, nx := 0, 0
+	restart := -1 // pattern index after the latest star
+	rn := 0       // the name index that star has reached
+	var rk byte
+	for px < len(atoms) || nx < len(s) {
+		steps++
+		if steps > limit {
+			return false, steps, true
+		}
+		if px < len(atoms) {
+			a := atoms[px]
+			switch a.kind {
+			case '*', 'S':
+				restart, rn, rk = px+1, nx, a.kind
+				px++
+				continue
+			default:
+				if nx < len(s) && a.matches(s[nx]) {
+					px++
+					nx++
+					continue
+				}
+			}
+		}
+		if restart >= 0 && rn < len(s) && (rk == 'S' || s[rn] != '/') {
+			rn++
+			px, nx = restart, rn
+			continue
+		}
+		return false, steps, false
 	}
-	limit := maxInt/filterK - 1024 // the sum below must stay under this
-	if limit < 0 || (weight > 0 && cells > limit/weight) {
-		return 0, false
-	}
-	sum := weight * cells // <= limit
-	if pbytes > limit-sum || pairs > limit-sum-pbytes {
-		return 0, false
-	}
-	return int(filterK*(pbytes+sum+pairs) + 1024), true
+	return true, steps, false
 }
 
-// glob matches under the budget: each pattern is compiled once, and a match
-// is charged what it computes, class ranges included.
-func (b *budget) glob(pattern, s string) (bool, error) {
-	if len(s) > MaxSubject {
-		return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
-	}
-	atoms, miss, err := b.atomsOf(pattern)
-	if err != nil {
-		return false, err
-	}
-	if miss {
-		b.charge(len(pattern) + 1)
-	}
-	weight := 0
-	for _, a := range atoms {
-		weight += a.weight() // at most MaxPattern * (1+512)
-	}
-	cells := len(s) + 1
-	if weight > (b.lim.MaxWork-1)/cells { // the product cannot wrap on 32 bits
-		panic(stop{errPlanBudget})
-	}
-	b.charge(weight*cells + 1)
-	return b.globMatch(atoms, s), nil
-}
-
-// globMatch fills the table row by row and looks at the deadline before each
-// row: a row is at most len(s) x 513 steps, so a stopped plan stops within one
-// row of work, however long the whole match would have been.
-func (b *budget) globMatch(atoms []atom, s string) bool {
+// tableMatch fills the match table row by row: the reference of the star loop,
+// and the matcher of a middle that holds a repetition.
+func tableMatch(atoms []atom, s string) bool {
 	m := len(s)
 	cur := make([]bool, m+1)
 	next := make([]bool, m+1)
 	cur[0] = true
 	for _, a := range atoms {
-		b.alive()
 		for j := range next {
 			next[j] = false
 		}
@@ -280,6 +307,24 @@ func (b *budget) globMatch(atoms []atom, s string) bool {
 	return cur[m]
 }
 
+// Glob reports whether s matches the pattern, with the GitHub filter syntax:
+// * any run of characters except '/', ** any run, ? zero or one of the
+// preceding character, + one or more of it, [a-z] a class, \ an escape. The
+// work is charged to a meter sized from the call's own input.
+func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
+	defer func() {
+		if err != nil {
+			ok = false
+		}
+	}()
+	defer guard(&err)
+	b, cancel := p.b.view()
+	defer cancel()
+	mt, stop := newMeter(b.ctx, int64(len(pattern)+len(s)))
+	defer stop()
+	return b.withMeter(mt).glob(pattern, s)
+}
+
 // Filter applies an ordered pattern list to s: a pattern starting with '!'
 // removes a previous match, a plain one adds it; the last pattern that
 // matches decides. A list of only negations is an error (nothing could ever
@@ -293,11 +338,186 @@ func (p *Plan) Filter(patterns []string, s string) (ok bool, err error) {
 	defer guard(&err)
 	b, cancel := p.b.view()
 	defer cancel()
-	fb, err := b.forFilter(patterns, []string{s})
+	n := int64(len(s))
+	for _, q := range patterns {
+		n += int64(len(q))
+	}
+	mt, stop := newMeter(b.ctx, n)
+	defer stop()
+	return b.withMeter(mt).filter(patterns, s)
+}
+
+// The meter of an EVENT. It is created once for the event (NewEventMeter) and
+// shared by every workflow and every filter that event is matched against, so
+// what a push costs does not grow with the number of workflows it is read by.
+//
+// It holds Base + PerByte units for each byte of the event and of the
+// workflows, up to the Ceiling; a unit is one byte examined by a matcher, at
+// most a few nanoseconds. Spending more is an error (errPlanBudget): the
+// caller runs the workflow or fails, never skips it.
+const (
+	EventBase    = 1 << 20
+	EventPerByte = 256
+	EventCeiling = 1 << 28 // about 0.5 s of one core on the reference machine, whatever the input
+)
+
+// meter counts the units of one event and carries its deadline.
+type meter struct {
+	used  atomic.Int64
+	limit int64
+	ctx   context.Context
+	ticks atomic.Uint32
+}
+
+// newMeter is the meter of a stand-alone call: Base + PerByte x bytes, at most the ceiling.
+func newMeter(ctx context.Context, bytes int64) (*meter, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	return &meter{limit: meterLimit(bytes), ctx: ctx}, cancel
+}
+
+func meterLimit(bytes int64) int64 {
+	if bytes < 0 || bytes > (EventCeiling-EventBase)/EventPerByte {
+		return EventCeiling
+	}
+	return EventBase + EventPerByte*bytes
+}
+
+func (m *meter) spend(n int64) error {
+	if n < 0 || n > m.limit-m.used.Load() {
+		return errPlanBudget
+	}
+	if m.used.Add(n) > m.limit {
+		return errPlanBudget
+	}
+	if m.ticks.Add(1)&63 == 0 || n >= bigCharge {
+		if err := m.ctx.Err(); err != nil {
+			return fmt.Errorf("plan stopped: %w", err)
+		}
+	}
+	return nil
+}
+
+func (m *meter) left() int64 { return m.limit - m.used.Load() }
+
+// EventMeter is the work meter and the deadline of one event.
+type EventMeter struct {
+	m      *meter
+	cancel context.CancelFunc
+}
+
+// NewEventMeter sizes the meter of ev for the plans it will be matched
+// against: EventBase + EventPerByte x (bytes of the event + bytes of the
+// workflows), at most EventCeiling units. Its deadline is the shortest
+// Limits.Timeout of the plans (default 30 s) from now, within the context of
+// the first plan. Close it when the event is done.
+func NewEventMeter(ev Event, plans ...*Plan) *EventMeter {
+	bytes := int64(eventSize(ev))
+	parent := context.Background()
+	timeout := 30 * time.Second
+	for i, p := range plans {
+		if p.w != nil {
+			bytes += int64(p.w.Size)
+		}
+		if t := p.b.lim.Timeout; i == 0 || t < timeout {
+			timeout = t
+		}
+		if i == 0 {
+			parent = p.b.ctx
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	return &EventMeter{m: &meter{limit: meterLimit(bytes), ctx: ctx}, cancel: cancel}
+}
+
+// Close releases the deadline.
+func (e *EventMeter) Close() { e.cancel() }
+
+// Spent is the units the event has cost so far.
+func (e *EventMeter) Spent() int64 { return e.m.used.Load() }
+
+// Limit is the units the event may cost.
+func (e *EventMeter) Limit() int64 { return e.m.limit }
+
+// ---- the budget side
+
+// withMeter is the budget of a filter call: the plan's caches and counters,
+// and the event's meter for the work of the filter.
+func (b *budget) withMeter(m *meter) *budget {
+	v := *b
+	v.fm = m
+	v.ctx = m.ctx
+	return &v
+}
+
+// cpatOf is the compiled form of pattern, compiled once per plan; the compile
+// is charged by its length, once.
+func (b *budget) cpatOf(pattern string) (*cpat, error) {
+	b.cmu.Lock()
+	c, ok := b.globs[pattern]
+	b.cmu.Unlock()
+	if ok {
+		return c, nil
+	}
+	atoms, err := compileGlob(pattern)
+	if err != nil {
+		return nil, err
+	}
+	c = newCpat(atoms)
+	b.gcharge(int64(len(pattern)) + 1)
+	b.cmu.Lock()
+	b.globs[pattern] = c
+	b.cmu.Unlock()
+	return c, nil
+}
+
+// gcharge charges the filter meter of the call (the plan's own when there is
+// none) and stops the plan when it refuses.
+func (b *budget) gcharge(n int64) {
+	if b.fm == nil {
+		if n > int64(b.lim.MaxWork) {
+			panic(stop{errPlanBudget})
+		}
+		b.charge(int(n))
+		return
+	}
+	if err := b.fm.spend(n); err != nil {
+		panic(stop{err})
+	}
+	b.total.Add(n)
+}
+
+func (b *budget) gleft() int64 {
+	if b.fm != nil {
+		return b.fm.left()
+	}
+	b.c.mu.Lock()
+	defer b.c.mu.Unlock()
+	return int64(b.lim.MaxWork - b.c.used)
+}
+
+// glob matches under the budget: what it examines is what it is charged.
+func (b *budget) glob(pattern, s string) (bool, error) {
+	if len(s) > MaxSubject {
+		return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
+	}
+	c, err := b.cpatOf(pattern)
 	if err != nil {
 		return false, err
 	}
-	return fb.filter(patterns, s)
+	ok, units, over := c.match(s, b.gleft())
+	if over {
+		panic(stop{errPlanBudget})
+	}
+	b.gcharge(units)
+	return ok, nil
+}
+
+// globMatch is the reference matcher: the whole table, no shortcut.
+func (b *budget) globMatch(atoms []atom, s string) bool {
+	for range atoms {
+		b.alive()
+	}
+	return tableMatch(atoms, s)
 }
 
 func (m *budget) filter(patterns []string, s string) (bool, error) {

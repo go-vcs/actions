@@ -67,8 +67,8 @@ func TestRound9FilterErrorsReachTheCaller(t *testing.T) {
 		t.Errorf("Filter: %v %v", ok, err)
 	}
 	b := tb()
-	if _, err := b.forFilter([]string{bad}, []string{"a"}); err == nil {
-		t.Error("forFilter accepted a pattern that does not compile")
+	if err := b.prepare([]string{bad}, true); err == nil {
+		t.Error("prepare accepted a pattern that does not compile")
 	}
 	if ok, err := b.glob(bad, "a"); ok || err == nil {
 		t.Errorf("glob: %v %v", ok, err)
@@ -119,63 +119,29 @@ func TestRound9CompileIsChargedOncePerPlan(t *testing.T) {
 	}
 }
 
-// The meter of a filter call refuses a size that wrapped or that this platform
-// cannot count (checked on a 32-bit limit, whatever the host).
-func TestRound9FilterNeedOverflow(t *testing.T) {
-	if n, ok := filterNeed(10, 5, 100, 3, math.MaxInt32); !ok || n != filterK*(10+500+3)+1024 {
-		t.Errorf("%d %v", n, ok)
+// The meter of an event is proportional to its bytes up to the ceiling, never
+// wraps, and refuses to spend a negative or a missing amount.
+func TestRound9MeterLimit(t *testing.T) {
+	if got := meterLimit(100); got != EventBase+EventPerByte*100 {
+		t.Errorf("%d", got)
 	}
-	if _, ok := filterNeed(10, 1<<20, 1<<20, 3, math.MaxInt32); ok {
-		t.Error("more than a 32-bit platform counts was accepted")
-	}
-	if _, ok := filterNeed(10, math.MaxInt64/2, 4, 3, math.MaxInt64); ok {
-		t.Error("a wrapped need was accepted")
-	}
-	if n, ok := filterNeed(0, 0, 0, 0, math.MaxInt32); !ok || n != 1024 {
-		t.Errorf("%d %v", n, ok)
-	}
-}
-
-// Each term of the meter is held to the limit by itself and in the sum, and a
-// negative term is refused: the wrap the checks exist for.
-func TestRound9FilterNeedEdges(t *testing.T) {
-	const lim = math.MaxInt32/filterK - 1024
-	for _, c := range []struct {
-		name                         string
-		pbytes, weight, cells, pairs int64
-		ok                           bool
-	}{
-		{"pbytes at the limit", lim, 0, 0, 0, true},
-		{"pbytes over", lim + 1, 0, 0, 0, false},
-		{"pairs at the limit", 0, 0, 0, lim, true},
-		{"pairs over", 0, 0, 0, lim + 1, false},
-		{"pbytes and pairs over together", 1, 0, 0, lim, false},
-		{"pairs and pbytes over together", lim, 0, 0, 1, false},
-		{"product at the limit", 0, lim, 1, 0, true},
-		{"product over", 0, lim, 2, 0, false},
-		{"product leaves no room", 1, lim, 1, 0, false},
-		{"negative pbytes", -5, 1, 1, 1, false},
-		{"negative weight", 5, -1, 1, 1, false},
-		{"negative cells", 5, 1, -1, 1, false},
-		{"negative pairs", 5, 1, 1, -1, false},
-	} {
-		if _, ok := filterNeed(c.pbytes, c.weight, c.cells, c.pairs, math.MaxInt32); ok != c.ok {
-			t.Errorf("%s: %v, want %v", c.name, ok, c.ok)
+	for _, n := range []int64{-1, math.MaxInt64, (EventCeiling-EventBase)/EventPerByte + 1} {
+		if got := meterLimit(n); got != EventCeiling {
+			t.Errorf("meterLimit(%d) = %d, want the ceiling", n, got)
 		}
 	}
-}
-
-// forFilter answers a need the platform cannot count with a budget refusal.
-func TestRound9ForFilterRefusesWhatCannotBeCounted(t *testing.T) {
-	old := countLimit
-	countLimit = 2048
-	defer func() { countLimit = old }()
-	if _, err := tb().forFilter([]string{"a*b"}, []string{strings.Repeat("a", 100)}); !errors.Is(err, errPlanBudget) {
-		t.Errorf("%v", err)
+	if got := meterLimit((EventCeiling - EventBase) / EventPerByte); got > EventCeiling {
+		t.Errorf("at the edge: %d", got)
 	}
-	countLimit = old
-	if _, err := tb().forFilter([]string{"a*b"}, []string{strings.Repeat("a", 100)}); err != nil {
-		t.Errorf("%v", err)
+	m := &meter{limit: 10, ctx: context.Background()}
+	if err := m.spend(10); err != nil {
+		t.Errorf("spending exactly the limit: %v", err)
+	}
+	if err := m.spend(1); !errors.Is(err, errPlanBudget) {
+		t.Errorf("one unit over: %v", err)
+	}
+	if err := m.spend(-1); !errors.Is(err, errPlanBudget) {
+		t.Errorf("negative: %v", err)
 	}
 }
 
@@ -254,13 +220,14 @@ func TestRound9StoppedPlanDoesNotFinishAMatch(t *testing.T) {
 // before the work would have ended.
 func TestRound9DeadlineStopsWorkInProgress(t *testing.T) {
 	skipBig(t)
-	class := "[" + strings.Repeat("abcdefghij", 10) + "]"
-	w := parse(t, "on:\n  push:\n    paths: ['"+strings.Repeat(class, 9)+"z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
+	// the pattern is within the event's units (about 0.8 of the 256 a byte): a
+	// slow one, not a refused one, so the DEADLINE, not the meter, stops it
+	w := parse(t, "on:\n  push:\n    paths: ['*"+strings.Repeat("a", 200)+"b*']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
 	files := make([]string, 100) // the most the filter ceiling serves of this pattern
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
-	p := New(w, Options{Limits: Limits{Timeout: 50 * time.Millisecond}})
+	p := New(w, Options{Limits: Limits{Timeout: 5 * time.Millisecond}})
 	start := time.Now()
 	ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
 	if ok || !errors.Is(err, context.DeadlineExceeded) {

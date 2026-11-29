@@ -29,7 +29,16 @@ type Limits struct {
 	MaxMatrixAxes    int // axes per matrix (default 32)
 	MaxAxisValues    int // values per axis, include or exclude entries (default 1000)
 	MaxNeeds         int // entries of one needs list (default 256: a job cannot need more jobs than a workflow has)
-	Expr             expr.Limits
+	// MaxFilterBytes bounds the bytes of the DISTINCT filter patterns of the
+	// whole workflow (default 32 KiB), counted once per list after the aliases
+	// are expanded and the duplicates removed: 1000 aliases of one pattern are
+	// one pattern. GitHub documents no limit on pattern text beyond the size of
+	// the workflow file; the filters of real workflows are a few hundred bytes
+	// (the seeds of testdata are all under 1 KiB), so 32 KiB is two orders of
+	// magnitude above use, and bounds the work of a filter at
+	// MaxFilterBytes x changed files.
+	MaxFilterBytes int
+	Expr           expr.Limits
 }
 
 // DefaultLimits are applied to zero fields.
@@ -37,7 +46,7 @@ func DefaultLimits() Limits {
 	return Limits{
 		MaxBytes: 256 << 10, MaxExpandedBytes: 2 << 20, MaxDepth: 64, MaxNodes: 100000, MaxScalar: 256 << 10,
 		MaxJobs: 256, MaxSteps: 1000, MaxMatrixAxes: 32, MaxAxisValues: 1000,
-		MaxNeeds: 256,
+		MaxNeeds: 256, MaxFilterBytes: 32 << 10,
 	}
 }
 
@@ -58,6 +67,7 @@ func (l Limits) withDefaults() Limits {
 	set(&l.MaxMatrixAxes, d.MaxMatrixAxes)
 	set(&l.MaxAxisValues, d.MaxAxisValues)
 	set(&l.MaxNeeds, d.MaxNeeds)
+	set(&l.MaxFilterBytes, d.MaxFilterBytes)
 	return l
 }
 
@@ -79,6 +89,7 @@ type parser struct {
 	lim     Limits
 	visited int
 	bytes   int // scalar bytes visited, aliases EXPANDED
+	filter  int // bytes of the distinct filter patterns so far
 
 	tmplOK map[*yaml.Node]bool // scalar nodes whose ${{ }} syntax was already checked
 }
@@ -609,6 +620,11 @@ func (p *parser) event(kv pair) (*Event, error) {
 		case "branches", "tags", "paths", "branches-ignore", "tags-ignore", "paths-ignore":
 			if err := CheckFilter(list, !strings.HasSuffix(f.key, "-ignore")); err != nil {
 				return nil, errAt(f.val, "on.%s.%s: %v", kv.key, f.key, err)
+			}
+			var n int
+			list, n = dedupFilter(list)
+			if p.filter += n; p.filter > p.lim.MaxFilterBytes {
+				return nil, errAt(f.val, "the distinct filter patterns of the workflow are longer than %d bytes", p.lim.MaxFilterBytes)
 			}
 		}
 		*dst = list

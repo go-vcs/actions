@@ -68,3 +68,24 @@ func CheckFilter(patterns []string, positive bool) error {
 	}
 	return nil
 }
+
+// dedupFilter removes the duplicate patterns of a filter list and returns the
+// bytes of what is left. The LAST occurrence of a pattern stays: a list is read
+// in order and the last pattern that matches decides, so a pattern repeated
+// later changes nothing by being earlier too. 1000 aliases of one pattern are
+// one pattern.
+func dedupFilter(list []string) ([]string, int) {
+	last := make(map[string]int, len(list))
+	for i, s := range list {
+		last[s] = i
+	}
+	out := make([]string, 0, len(last))
+	n := 0
+	for i, s := range list {
+		if last[s] == i {
+			out = append(out, s)
+			n += len(s)
+		}
+	}
+	return out, n
+}

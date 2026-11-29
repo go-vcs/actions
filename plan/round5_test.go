@@ -56,25 +56,25 @@ func TestRound5DefaultNameIsBounded(t *testing.T) {
 func TestRound5PathFiltersShareOneBudget(t *testing.T) {
 	skipTiming(t)
 	skipBig(t)
-	w := parse(t, "on:\n  push:\n    paths: ['"+strings.Repeat("*", 1000)+"b']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
+	w := parse(t, slowWorkflow(1))
 	files := make([]string, MaxFiles)
 	for i := range files {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
-	// the filter's budget is proportional to its input up to the absolute
-	// ceiling: a push this large (1001 weight x 12M cells) is over it, so it is
+	// the event's budget is proportional to its input up to the absolute
+	// ceiling: a push this large (3000 names x 4 KB x 300) is over it, so it is
 	// refused with an error, never skipped
 	ok, err := Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: files})
 	if ok || !errors.Is(err, ErrBudget) {
 		t.Fatalf("%v %v", ok, err)
 	}
-	// a third of it fits, and is matched (false: no path ends in b)
-	ok, err = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: files[:60]})
+	// one name fits, and is matched (false: no 'b' after 300 a's)
+	ok, err = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: files[:1]})
 	if err != nil || ok {
 		t.Fatalf("%v %v", ok, err)
 	}
 	// a few small files are still matched
-	ok, err = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: []string{"ab"}})
+	ok, err = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: []string{strings.Repeat("a", 300) + "b"}})
 	if err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
 	}

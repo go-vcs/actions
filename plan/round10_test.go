@@ -28,58 +28,67 @@ func longNames(n int) []string {
 	return files
 }
 
-// F1: a filter call needs at most maxFilterWork, whatever the input: the
-// aliases of one pattern and the junk names of a pusher are refused up front,
-// in far less than the deadline, with a budget error and never a "no match".
-func TestRound10FilterWorkHasAnAbsoluteCeiling(t *testing.T) {
+// F1: an event costs at most EventCeiling units, whatever the input and
+// however many workflows read it; what costs more is refused with a budget
+// error, never a "no match". The aliases of one pattern are ONE pattern now
+// (the parser removes the duplicates) and cost one unit a name.
+func TestRound10EventWorkHasAnAbsoluteCeiling(t *testing.T) {
 	skipBig(t)
-	pushWith := func(t *testing.T, w *workflow.Workflow, files []string) {
-		t.Helper()
+	t.Run("aliases of a 1 KB pattern are one pattern", func(t *testing.T) {
+		w := parse(t, aliasWorkflow(strings.Repeat("a", MaxPattern), 1000))
+		if n := len(w.On["push"].Paths); n != 1 {
+			t.Fatalf("%d patterns after the aliases, want 1", n)
+		}
+		ok, err := New(w, Options{}).Matches(Event{Name: "push", Ref: "refs/heads/main", Files: longNames(MaxFiles)})
+		if ok || err != nil {
+			t.Errorf("%v %v, want a plain no-match", ok, err)
+		}
+	})
+	t.Run("a pusher against thirty-two distinct slow patterns", func(t *testing.T) {
 		start := time.Now()
+		w := parse(t, slowWorkflow(32))
 		p := New(w, Options{})
-		ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
+		m := NewEventMeter(Event{Name: "push", Files: longNames(MaxFiles)}, p)
+		defer m.Close()
+		ok, err := p.MatchesIn(m, Event{Name: "push", Ref: "refs/heads/main", Files: longNames(MaxFiles)})
 		if ok || !errors.Is(err, ErrBudget) {
 			t.Errorf("%v %v, want false and a budget error", ok, err)
 		}
-		if p.b.spent() > maxFilterWork {
-			t.Errorf("%d units were spent, more than the ceiling %d", p.b.spent(), maxFilterWork)
+		if m.Spent() > EventCeiling {
+			t.Errorf("%d units were spent, more than the ceiling %d", m.Spent(), EventCeiling)
 		}
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("the refusal took %v: it was not up front", d)
-		}
-	}
-	t.Run("aliases of a 1 KB pattern", func(t *testing.T) {
-		w := parse(t, aliasWorkflow(strings.Repeat("a", MaxPattern), 1000))
-		pushWith(t, w, longNames(8))
-	})
-	t.Run("a pusher against fifty patterns", func(t *testing.T) {
-		var sb strings.Builder
-		sb.WriteString("on:\n  push:\n    paths:\n")
-		for i := 0; i < 50; i++ {
-			fmt.Fprintf(&sb, "      - 'services/svc%02d/**/*.go'\n", i)
-		}
-		sb.WriteString("jobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
-		pushWith(t, parse(t, sb.String()), longNames(MaxFiles-1))
+		t.Logf("one slow workflow: refused after %d units in %v", m.Spent(), time.Since(start))
 	})
 }
 
-// The ceiling is on the need, exactly: a need at the ceiling is served, one
-// unit over is refused.
-func TestRound10FilterNeedCeilingEdge(t *testing.T) {
-	const pairs = 1 << 20
-	// need = filterK*(pbytes + weight*cells + pairs) + 1024
-	lim := int64(maxFilterWork)
-	room := lim/filterK - 1024 // the most that weight x cells + pairs can be
-	if n, ok := filterNeed(0, 1, room-pairs, pairs, lim); !ok || int64(n) > lim {
-		t.Errorf("a need at the ceiling: %d %v", n, ok)
+// slowWorkflow is a workflow of n DISTINCT 1 KB patterns of the shape that
+// makes the star loop do its worst against a name of 'a's: n x 3000 names x
+// 4 KB would cost far more than the ceiling.
+func slowWorkflow(n int) string {
+	var sb strings.Builder
+	sb.WriteString("on:\n  push:\n    paths:\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&sb, "      - '*%sb*'\n", strings.Repeat("a", 300+i))
 	}
-	if _, ok := filterNeed(0, 1, room-pairs+1, pairs, lim); ok {
-		t.Error("a need over the ceiling was served")
+	sb.WriteString("jobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
+	return sb.String()
+}
+
+// The ceiling is exact: the meter serves what it holds and one unit more is
+// refused, with the ceiling as its upper bound whatever the bytes.
+func TestRound10EventMeterEdge(t *testing.T) {
+	w := parse(t, aliasWorkflow("a*", 1))
+	ev := Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}
+	m := NewEventMeter(ev, New(w, Options{}))
+	defer m.Close()
+	if m.Limit() <= EventBase || m.Limit() > EventCeiling {
+		t.Errorf("limit %d outside (%d, %d]", m.Limit(), EventBase, EventCeiling)
 	}
-	// forFilter applies the ceiling, not only the platform's own count
-	w := parse(t, aliasWorkflow(strings.Repeat("a", MaxPattern), 1000))
-	if _, err := New(w, Options{}).b.forFilter(w.On["push"].Paths, longNames(8)); !errors.Is(err, errPlanBudget) {
-		t.Errorf("forFilter: %v", err)
+	if err := m.m.spend(m.Limit()); err != nil {
+		t.Errorf("the whole limit: %v", err)
+	}
+	if err := m.m.spend(1); !errors.Is(err, errPlanBudget) {
+		t.Errorf("one more: %v", err)
 	}
 }
 

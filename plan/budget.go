@@ -333,6 +333,39 @@ func (b *budget) mask(s string) string {
 	return b.ac.mask(s)
 }
 
+// maskScalarMap is maskValue for a map of scalars when nothing is masked: the
+// map itself is the answer (the caller owns it), and the units charged are
+// those maskDeep charges for the map, its keys and its values.
+func (b *budget) maskScalarMap(m map[string]any) (map[string]any, bool) {
+	if !b.ac.empty() {
+		return nil, false
+	}
+	for _, v := range m {
+		switch v.(type) {
+		case string, float64, bool, nil:
+		default:
+			return nil, false
+		}
+	}
+	b.charge(1)              // the map
+	b.retain(48 + 48*len(m)) // its table
+	b.charge(2*len(m) + 1)   // sortedKeys: a mask a key, then the sort
+	for k, v := range m {
+		b.retain(len(k) + 16)
+		b.charge(1) // mask(k)
+		b.charge(1) // the value
+		switch x := v.(type) {
+		case string:
+			b.retain(len(x) + 16)
+			b.charge(1) // mask(x)
+		case float64, bool:
+			b.retain(16)
+			b.charge(1)
+		}
+	}
+	return m, true
+}
+
 func (b *budget) maskValue(v any) any { return b.maskDeep(v, 0) }
 
 func (b *budget) maskDeep(v any, depth int) any {

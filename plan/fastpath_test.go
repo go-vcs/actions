@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-vcs/actions/expr"
+	"github.com/go-vcs/actions/workflow"
 )
 
 // A text with no expression is returned as Eval would return it.
@@ -64,5 +65,63 @@ func TestSortedKeysUnmaskedMatchesMasked(t *testing.T) {
 	// per key one unit for its mask (nothing to scan), then len+1 for the sort
 	if want := 2*len(m) + 1; plain.c.used != want {
 		t.Errorf("charged %d, want %d", plain.c.used, want)
+	}
+}
+
+// The shared-map path charges exactly what maskDeep charges, and hands back
+// the same content.
+func TestMaskScalarMapChargesAsMaskDeep(t *testing.T) {
+	m := map[string]any{"os": "linux", "go": 1.0, "race": true, "x": nil, "long-key-name": "a longer value"}
+	a, b := newBudget(Options{}), newBudget(Options{})
+	want, _ := a.maskDeep(m, 0).(map[string]any)
+	got, ok := b.maskScalarMap(m)
+	if !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v %v, want %v", got, ok, want)
+	}
+	if a.c.used != b.c.used || a.ret.Load() != b.ret.Load() {
+		t.Errorf("work %d retained %d, maskDeep %d %d", b.c.used, b.ret.Load(), a.c.used, a.ret.Load())
+	}
+	if _, ok := b.maskScalarMap(map[string]any{"l": []any{1.0}}); ok {
+		t.Error("a nested value must take the copying path")
+	}
+}
+
+// BenchmarkMatrixCombos is the matrix alone (evaluate the axes, take the
+// product, exclude, include), without building a Job per combination: the
+// work act's GetMatrixes does, to compare against it.
+func BenchmarkMatrixCombos(b *testing.B) {
+	w, err := workflow.Parse([]byte(`
+on: push
+jobs:
+  t:
+    runs-on: x
+    strategy:
+      matrix:
+        os: [a, b, c, d]
+        go: [1, 2, 3, 4]
+        v: [x, y, z]
+        exclude:
+          - {os: a, go: 1}
+        include:
+          - {os: e, go: 9}
+    steps: [{run: y}]
+`), workflow.Limits{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	m := w.Jobs["t"].Strategy.Matrix
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		bu := newBudget(Options{})
+		base := bu.contexts(Options{})
+		ev := func(s string) (any, error) { return bu.eval(base, s) }
+		def, err := evalMatrix(m, ev, bu)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := def.expand(bu.lim.MaxMatrix, bu); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

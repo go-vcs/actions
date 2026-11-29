@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -340,6 +341,9 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 	}
 	out := make([]*Job, 0, len(combos))
 	ctx := opt.contexts() // one copy: each instance replaces its matrix and strategy, and is charged as before
+	strategy := map[string]any{
+		"fail-fast": failFast, "job-index": 0.0, "job-total": float64(len(combos)), "max-parallel": float64(maxParallel),
+	}
 	for i, c := range combos {
 		b.charge(len(opt.Contexts) + 8)
 		var matrix any
@@ -347,9 +351,8 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 			matrix = c.Values
 		}
 		ctx["matrix"] = matrix
-		ctx["strategy"] = map[string]any{
-			"fail-fast": failFast, "job-index": float64(i), "job-total": float64(len(combos)), "max-parallel": float64(maxParallel),
-		}
+		strategy["job-index"] = float64(i) // the one entry that changes
+		ctx["strategy"] = strategy
 		// what the job instance keeps: its struct, a copy of its needs (a string
 		// header and the bytes of each), the contexts' share
 		kept := 512
@@ -363,14 +366,27 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 		}
 		if len(c.Keys) > 0 {
 			j.Key = id + "/" + strconv.Itoa(i)
-			j.Matrix, _ = b.maskValue(c.Values).(map[string]any)
+			if shared, ok := b.maskScalarMap(c.Values); ok {
+				j.Matrix = shared
+			} else {
+				j.Matrix, _ = b.maskValue(c.Values).(map[string]any)
+			}
 			j.MatrixKeys = make([]string, 0, len(c.Keys))
-			seen := make(map[string]bool, len(c.Keys))
+			var seen map[string]bool // a scan for few keys, a map beyond: never quadratic
+			if len(c.Keys) > 32 {
+				seen = make(map[string]bool, len(c.Keys))
+			}
 			for _, key := range c.Keys { // keys that mask alike are one key
-				if m := b.mask(key); !seen[m] {
+				m := b.mask(key)
+				if seen != nil {
+					if seen[m] {
+						continue
+					}
 					seen[m] = true
-					j.MatrixKeys = append(j.MatrixKeys, m)
+				} else if slices.Contains(j.MatrixKeys, m) {
+					continue
 				}
+				j.MatrixKeys = append(j.MatrixKeys, m)
 			}
 		}
 		ev := func(s string) (any, error) { return b.eval(ctx, s) }

@@ -229,7 +229,15 @@ func TestRound4AbandonedCallsAreBoundedConcurrently(t *testing.T) {
 	if n := inflight.Load(); n > maxAbandoned {
 		t.Errorf("%d abandoned calls, bound %d", n, maxAbandoned)
 	}
-	if g := runtime.NumGoroutine(); g > before+maxAbandoned+2 {
+	// the 200 workers have called Done but may not have exited yet
+	var g int
+	for i := 0; i < 300; i++ {
+		if g = runtime.NumGoroutine(); g <= before+maxAbandoned+2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if g > before+maxAbandoned+2 {
 		t.Errorf("%d goroutines, %d before", g, before)
 	}
 	close(release)

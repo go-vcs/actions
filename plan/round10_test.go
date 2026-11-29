@@ -165,6 +165,41 @@ func TestRound10ParserRefusesAFilterThatCannotMatch(t *testing.T) {
 	}
 }
 
+// must turns an error of a match that cannot fail into a stop of the plan.
+func TestRound10MustStopsOnAnError(t *testing.T) {
+	if !must(true, nil) || must(false, nil) {
+		t.Error("must changed the answer")
+	}
+	var got error
+	func() {
+		defer guard(&got)
+		must(false, errPlanBudget)
+	}()
+	if !errors.Is(got, errPlanBudget) {
+		t.Errorf("%v", got)
+	}
+}
+
+// Each malformed class is refused for its own reason, by the planner and by
+// the parser alike (a guard that shifted by one would give another message).
+func TestRound10ClassErrorsSayWhy(t *testing.T) {
+	for p, want := range map[string]string{
+		"[":     "unclosed",
+		"a[b":   "unclosed",
+		"[]":    "empty class",
+		"[!]":   "empty class",
+		"[z-a]": "reversed range",
+	} {
+		_, cerr := compileGlob(p)
+		perr := workflow.CheckFilter([]string{p}, false)
+		for who, err := range map[string]error{"compile": cerr, "parser": perr} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s %q: %v, want %q", who, p, err, want)
+			}
+		}
+	}
+}
+
 // The parser's check and the planner's compile agree on every pattern: what
 // one refuses the other refuses.
 func TestRound10ParserCheckAgreesWithCompile(t *testing.T) {

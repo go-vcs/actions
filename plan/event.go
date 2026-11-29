@@ -139,6 +139,16 @@ func refFilter(b *budget, pos, ignore []string, ref string) (bool, error) {
 	return true, nil
 }
 
+// must is the answer of a match whose patterns and subjects forFilter has
+// already compiled and measured, so that it cannot fail; if it ever does, the
+// plan stops with that error (guard returns it), never with a "no match".
+func must(ok bool, err error) bool {
+	if err != nil {
+		panic(stop{err})
+	}
+	return ok
+}
+
 // pathsMatch: with paths, at least one changed file must pass the filter; with
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
@@ -165,22 +175,14 @@ func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 	}
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {
-			ok, err := m.filter(cfg.Paths, f)
-			if err != nil {
-				return false, err
-			}
-			if ok {
+			if must(m.filter(cfg.Paths, f)) {
 				return true, nil
 			}
 			continue
 		}
 		escapes := true
 		for _, p := range cfg.PathsIgnore {
-			ok, err := m.glob(p, f)
-			if err != nil {
-				return false, err
-			}
-			if ok {
+			if must(m.glob(p, f)) {
 				escapes = false
 				break
 			}

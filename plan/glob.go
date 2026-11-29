@@ -70,12 +70,12 @@ func compileGlob(p string) ([]atom, error) {
 			out[len(out)-1].rep = c
 		case c == '[':
 			end := strings.IndexByte(p[i+1:], ']')
-			if end <= 0 {
+			if end < 0 {
 				return nil, fmt.Errorf("glob pattern has an unclosed '['")
 			}
 			body := p[i+1 : i+1+end]
 			a := atom{kind: 'c'}
-			if body[0] == '!' {
+			if strings.HasPrefix(body, "!") {
 				a.neg = true
 				body = body[1:]
 			}

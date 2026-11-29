@@ -21,13 +21,10 @@ func checkGlob(p string) error {
 		switch c := p[i]; {
 		case c == '[':
 			end := strings.IndexByte(p[i+1:], ']')
-			if end <= 0 {
+			if end < 0 {
 				return fmt.Errorf("glob pattern has an unclosed '['")
 			}
-			body := p[i+1 : i+1+end]
-			if body[0] == '!' {
-				body = body[1:]
-			}
+			body := strings.TrimPrefix(p[i+1:i+1+end], "!")
 			if body == "" {
 				return fmt.Errorf("glob pattern has an empty class")
 			}

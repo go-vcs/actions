@@ -85,7 +85,7 @@ func TestRound6MaskCharges(t *testing.T) {
 
 func TestRound6GlobSyntaxErrors(t *testing.T) {
 	p := New(&workflow.Workflow{}, Options{})
-	for pat, want := range map[string]string{"a[": "unclosed", "[]": "unclosed", "[]]": "unclosed", "a[!]": "empty class"} {
+	for pat, want := range map[string]string{"a[": "unclosed", "[]": "empty class", "[]]": "empty class", "a[!]": "empty class"} {
 		if _, err := p.Glob(pat, "a"); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v, want %q", pat, err, want)
 		}

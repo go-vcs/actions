@@ -47,6 +47,9 @@ func (p *Plan) MatchesIn(m *EventMeter, ev Event) (ok bool, err error) {
 		}
 	}()
 	defer guard(&err)
+	if m == nil || m.m == nil {
+		return false, errNoMeter
+	}
 	b, cancel := p.b.view()
 	defer cancel()
 	b.alive()

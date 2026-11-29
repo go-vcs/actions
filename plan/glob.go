@@ -7,6 +7,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -102,6 +103,15 @@ func compileGlob(p string) ([]atom, error) {
 			if body == "" {
 				return nil, fmt.Errorf("glob pattern has an empty class")
 			}
+			// a class holds BYTES, and a name is matched byte by byte: "[é]" would
+			// hold the two bytes of é and match neither the letter nor anything
+			// else the author means. A silent no-match is a skipped workflow, so a
+			// byte above 0x7f is an error here.
+			for k := 0; k < len(body); k++ {
+				if body[k] >= 0x80 {
+					return nil, fmt.Errorf("glob pattern has a non-ASCII byte in a class (classes are ASCII)")
+				}
+			}
 			for k := 0; k < len(body); k++ {
 				lo, hi := body[k], body[k]
 				if k+2 < len(body) && body[k+1] == '-' {
@@ -194,10 +204,17 @@ func newCpat(atoms []atom) *cpat {
 	return c
 }
 
-// floor is the least a match is charged: a quarter of an atom, so a name that
-// is refused at its first byte still pays for the call and for the pattern it
-// was set against.
-func (c *cpat) floor() int64 { return int64(len(c.atoms)/4) + 1 }
+// callUnits is the fixed cost of one call, in units: the lookup of the compiled
+// pattern (a mutex and a map), the charge to the event's meter (two atomic
+// adds) and the tick. Measured at 12 to 13 ns per call whatever the pattern
+// (TestRound13CallCostIsCharged) against 2.7 ns for a unit of the star loop
+// on the same machine: 5 units, charged as 6.
+const callUnits = 6
+
+// floor is the least a match is charged: the fixed cost of the call, and a
+// quarter of an atom, so a name that is refused at its first byte still pays
+// for the call and for the pattern it was set against.
+func (c *cpat) floor() int64 { return callUnits + int64(len(c.atoms)/4) }
 
 // match reports whether s matches, and the units it cost: the bytes it
 // examined, never less than floor. It stops, with over set, as soon as it has
@@ -338,6 +355,9 @@ func (p *Plan) GlobIn(m *EventMeter, pattern, s string) (ok bool, err error) {
 		}
 	}()
 	defer guard(&err)
+	if m == nil || m.m == nil {
+		return false, errNoMeter
+	}
 	b, cancel := p.b.view()
 	defer cancel()
 	bb, done := b.withMeter(m.m)
@@ -356,12 +376,19 @@ func (p *Plan) FilterIn(m *EventMeter, patterns []string, s string) (ok bool, er
 		}
 	}()
 	defer guard(&err)
+	if m == nil || m.m == nil {
+		return false, errNoMeter
+	}
 	b, cancel := p.b.view()
 	defer cancel()
 	bb, done := b.withMeter(m.m)
 	defer done()
 	return bb.filter(patterns, s)
 }
+
+// errNoMeter is what a call without the meter of its event answers: an error,
+// never a match and never a panic.
+var errNoMeter = errors.New("plan: no event meter (use NewEventMeter)")
 
 // The meter of an EVENT. It is created once for the event (NewEventMeter) and
 // shared by every workflow and every filter that event is matched against, so
@@ -374,7 +401,11 @@ func (p *Plan) FilterIn(m *EventMeter, patterns []string, s string) (ok bool, er
 const (
 	EventBase    = 1 << 20
 	EventPerByte = 256
-	EventCeiling = 1 << 28 // about 0.5 s of one core on the reference machine, whatever the input
+	// 2^28 units at 2.9 ns (the star loop, the slowest shape measured: a call is
+	// 12 ns for 6 units) is about 0.8 s of one core on the reference machine,
+	// whatever the input; 1.5 to 3.4 s measured at a load of 60, a hosted runner
+	// is 2 to 4 times slower (TestRound13CeilingTime).
+	EventCeiling = 1 << 28
 )
 
 // meter counts the units of one event and carries its deadline.

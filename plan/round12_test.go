@@ -104,7 +104,7 @@ func TestRound12UnitCostDoesNotDependOnThePattern(t *testing.T) {
 	} {
 		ns, units := r12NsPerUnit(t, c.pat, c.name)
 		t.Logf("%-28s %9d units %6.2f ns/unit (baseline %.2f)", c.what, units, ns, baseline)
-		if ns > 8*baseline+2 {
+		if ns > 3*baseline { // the measured worst is 1.5x; TestRound13UnitCostIsAnchored holds the absolute figure
 			t.Errorf("%s: %.2f ns per unit against %.2f for a literal star loop: a unit is not what it costs", c.what, ns, baseline)
 		}
 	}

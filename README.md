@@ -121,11 +121,17 @@ fmt.Print(pl) // one deterministic line per job instance
   star runs Cox's single-restart star loop, and a middle with repetitions (or
   both star kinds) a linear table. A `[...]` class is compiled to a 256-bit set
   when the pattern is parsed, so a byte is one lookup however many ranges the
-  class has and a unit is the same time everywhere. Pattern 1024 bytes, subject
-  4096 bytes.
+  class has and a unit is the same time everywhere. A class holds ASCII bytes
+  only: a byte above 0x7f in one (`[é]`) is a parse error, not a class that
+  matches nothing. Pattern 1024 bytes, subject 4096 bytes.
   The work of an EVENT is metered once, whatever the number of workflows
-  (`NewEventMeter`, `Plan.MatchesIn`): `1 MiB + 256 units a byte` of event and
-  workflow, at most 2^28 units (about half a second of one core). A match is
+  (`NewEventMeter`, `Plan.MatchesIn`; a nil or zero meter is an error): `1 MiB +
+  256 units a byte` of event and workflow, at most 2^28 units. A unit is 2.9 ns
+  at most on the reference machine (the star loop, the slowest shape measured;
+  a call costs 12 ns and is charged 6 units), so the ceiling is about 0.8 s of
+  one core there; a hosted runner is 2 to 4 times slower, and spending the whole
+  ceiling took 1.5 to 3.4 s at a load of 60 (`TestRound13CeilingTime`,
+  `TestRound13UnitCostIsAnchored`). A match is
   charged what it examined, so an ordinary push (200 patterns, 3000 files) costs
   a few thousand units; what exceeds the meter is refused with `ErrBudget`,
   never read as "no match". Duplicate filter patterns are removed when the

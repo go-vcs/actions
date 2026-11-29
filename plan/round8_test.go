@@ -184,9 +184,10 @@ func TestRound8RetainedBytesAreBounded(t *testing.T) {
 // The plan's own deadline: an expired one is an error, never a quiet false.
 func TestRound8DeadlineIsAnError(t *testing.T) {
 	w := parse(t, "on:\n  push:\n    paths: ['src/**']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	// a deadline already in the past: expired at once, whatever the resolution of
+	// the platform's timers (a 1 ns timeout and a sleep were late on windows)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	time.Sleep(time.Millisecond)
 	p := New(w, Options{Context: ctx})
 	if ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: []string{"src/a"}}); ok || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Matches: %v %v", ok, err)

@@ -141,6 +141,10 @@ func TestExpressionConformance(t *testing.T) {
 // knownWorkflow lists the files on which we disagree with act, and why.
 var knownWorkflow = map[string]string{}
 
+// knownBothRefuse lists the corpus files that act and we both refuse (they
+// compare nothing), and why.
+var knownBothRefuse = map[string]string{}
+
 func sortedCopy(s []string) []string {
 	out := append([]string(nil), s...)
 	sort.Strings(out)
@@ -153,7 +157,8 @@ func TestWorkflowConformance(t *testing.T) {
 		t.Fatalf("no corpus: %v", err)
 	}
 	var diffs []string
-	both := 0
+	both, compared, deferred := 0, 0, 0
+	var bothRefuse []string
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
@@ -169,6 +174,9 @@ func TestWorkflowConformance(t *testing.T) {
 		ow, oerr := workflow.Parse(data, workflow.Limits{})
 		switch {
 		case aerr != nil && oerr != nil:
+			// agreement, but recorded: a corpus file both refuse compares nothing,
+			// so each one must be listed in knownBothRefuse with its reason
+			bothRefuse = append(bothRefuse, filepath.Base(f))
 			continue
 		case aerr != nil:
 			rec("act refuses (%v), we accept", aerr)
@@ -214,14 +222,24 @@ func TestWorkflowConformance(t *testing.T) {
 				continue
 			}
 			if perr != nil || (len(jobs) == 1 && jobs[0].Deferred) {
-				continue // the matrix reads a context act could not read either
+				deferred++ // the matrix reads a context act could not read either: counted, not compared
+				continue
 			}
+			compared++
 			if len(combos) != len(jobs) {
 				rec("job %s matrix act=%d combinations ours=%d", id, len(combos), len(jobs))
 			}
 		}
 	}
-	t.Logf("%d files, %d accepted by both", len(files), both)
+	t.Logf("%d files, %d accepted by both, %d refused by both %v, %d matrices compared, %d deferred", len(files), both, len(bothRefuse), bothRefuse, compared, deferred)
+	for _, n := range bothRefuse {
+		if _, ok := knownBothRefuse[n]; !ok {
+			t.Errorf("%s: both parsers refuse it and nothing says why (add it to knownBothRefuse, or fix the file)", n)
+		}
+	}
+	if both == 0 || compared == 0 {
+		t.Errorf("the corpus compared nothing: %d workflows, %d matrices", both, compared)
+	}
 	for _, d := range diffs {
 		t.Errorf("unexplained difference: %s", d)
 	}

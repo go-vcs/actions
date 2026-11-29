@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // S1: an element of any type costs at least the 16 B interface slot norm
@@ -74,8 +75,9 @@ func (okFiler) HashFiles(_ context.Context, _ []string) (string, error) {
 // Mutant: the map key size is part of typedBytes.
 func TestRound8TypedBytesCountsMapKeys(t *testing.T) {
 	m := map[string][4]int64{"a": {}, "b": {}}
-	if got := typedBytes(reflect.ValueOf(m)); got != 2*(32+16) {
-		t.Errorf("typedBytes = %d, want %d", got, 2*48)
+	want := 2 * (32 + int(unsafe.Sizeof(""))) // a string is 8 bytes on 32-bit
+	if got := typedBytes(reflect.ValueOf(m)); got != want {
+		t.Errorf("typedBytes = %d, want %d", got, want)
 	}
 }
 

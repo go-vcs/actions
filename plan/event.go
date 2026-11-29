@@ -155,12 +155,8 @@ func (b *budget) prepare(patterns []string, trim bool) error {
 }
 
 func refFilter(b *budget, pos, ignore []string, ref string) (bool, error) {
-	if err := b.prepare(pos, true); err != nil {
-		return false, err
-	}
-	if err := b.prepare(ignore, false); err != nil {
-		return false, err
-	}
+	must(true, b.prepare(pos, true)) // a pattern that does not compile stops the plan
+	must(true, b.prepare(ignore, false))
 	if len(pos) > 0 {
 		return b.filter(pos, ref)
 	}
@@ -207,12 +203,8 @@ func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 			return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
 		}
 	}
-	if err := b.prepare(cfg.Paths, true); err != nil {
-		return false, err
-	}
-	if err := b.prepare(cfg.PathsIgnore, false); err != nil {
-		return false, err
-	}
+	must(true, b.prepare(cfg.Paths, true))
+	must(true, b.prepare(cfg.PathsIgnore, false))
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {
 			if must(b.filter(cfg.Paths, f)) {

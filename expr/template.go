@@ -74,6 +74,20 @@ func (t *Template) HasExpr() bool {
 	return false
 }
 
+// Literal returns the text of a template that holds no expression, which is
+// what Eval returns for it, without the cost of an evaluation.
+func (t *Template) Literal() (string, bool) {
+	switch len(t.parts) {
+	case 0:
+		return "", true
+	case 1:
+		if t.parts[0].node == nil {
+			return t.parts[0].lit, true
+		}
+	}
+	return "", false
+}
+
 // Single reports whether the template is exactly one expression, whose typed
 // value Eval then returns.
 func (t *Template) Single() bool { return len(t.parts) == 1 && t.parts[0].node != nil }

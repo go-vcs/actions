@@ -190,9 +190,11 @@ func (b *budget) sameDeep(x, y any, depth int) bool {
 	return false
 }
 
-func (b *budget) matchesAll(c Combo, entry map[string]any) bool {
+// matchesAll reports whether c agrees with every key of entry; keys are the
+// sorted keys of entry, computed once by the caller, not once a combination.
+func (b *budget) matchesAll(c Combo, entry map[string]any, keys []string) bool {
 	b.charge(len(entry))
-	for _, k := range slices.Sorted(maps.Keys(entry)) {
+	for _, k := range keys {
 		v := entry[k]
 		b.charge(len(k) + 1)
 		cv, ok := c.Values[k]
@@ -227,7 +229,7 @@ func (d *matrixDef) expand(max int, b *budget) ([]Combo, error) {
 		idx := make([]int, len(d.order))
 		for {
 			spend(len(d.order) + 2)
-			c := Combo{Values: make(map[string]any, len(d.order))}
+			c := Combo{Keys: make([]string, 0, len(d.order)), Values: make(map[string]any, len(d.order))}
 			for i, k := range d.order {
 				c.set(k, d.axes[k][idx[i]])
 			}
@@ -245,12 +247,16 @@ func (d *matrixDef) expand(max int, b *budget) ([]Combo, error) {
 			}
 		}
 	}
+	exKeys := make([][]string, len(d.exclude))
+	for i, e := range d.exclude {
+		exKeys[i] = slices.Sorted(maps.Keys(e))
+	}
 	kept := combos[:0:0]
 	for _, c := range combos {
 		drop := false
-		for _, e := range d.exclude {
+		for i, e := range d.exclude {
 			spend(len(e) + 1)
-			if len(e) > 0 && b.matchesAll(c, e) {
+			if len(e) > 0 && b.matchesAll(c, e, exKeys[i]) {
 				drop = true
 				break
 			}

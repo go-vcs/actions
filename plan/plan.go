@@ -339,8 +339,9 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 		combos = []Combo{{}}
 	}
 	out := make([]*Job, 0, len(combos))
+	ctx := opt.contexts() // one copy: each instance replaces its matrix and strategy, and is charged as before
 	for i, c := range combos {
-		ctx := b.contexts(opt)
+		b.charge(len(opt.Contexts) + 8)
 		var matrix any
 		if len(c.Keys) > 0 {
 			matrix = c.Values
@@ -363,6 +364,7 @@ func (p *Plan) expand(b *budget, id string, opt Options) (jobs []*Job, err error
 		if len(c.Keys) > 0 {
 			j.Key = id + "/" + strconv.Itoa(i)
 			j.Matrix, _ = b.maskValue(c.Values).(map[string]any)
+			j.MatrixKeys = make([]string, 0, len(c.Keys))
 			seen := make(map[string]bool, len(c.Keys))
 			for _, key := range c.Keys { // keys that mask alike are one key
 				if m := b.mask(key); !seen[m] {

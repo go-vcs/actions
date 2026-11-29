@@ -10,11 +10,18 @@
 GitHub Actions workflow engine and gitea-runner protocol server. Part of
 [go-vcs](https://github.com/go-vcs), a light, secure Git forge.
 
-Status: **not started**. The repository holds a licence, this README and a
-package comment. It is milestone 5 of the
+Status: **in progress, not tagged yet**. This is milestone 5 of the
 [design](https://github.com/go-vcs/forge/blob/main/docs/design.md): workflow
 parsing and planning (matrix, `needs`, expressions) and the server side of the
 gitea-runner protocol, reusable without the forge.
+
+| Part | State |
+| --- | --- |
+| `expr`, the `${{ }}` expression evaluator | available (one work budget per template, counted in bytes; per-tenant caps on `hashFiles`) |
+| `workflow`, the workflow YAML parser | available |
+| the planner, `plan` (matrix, `needs`) | coming: under review, not in `main` |
+| conformance suite | coming: under review, not in `main` |
+| gitea-runner protocol server | not started |
 
 ## `expr`: the expression language
 

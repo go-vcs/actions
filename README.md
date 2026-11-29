@@ -94,3 +94,72 @@ axes, 1000 values per axis. Errors carry a line and never a scalar value.
 `Credentials.Password` of a container is redacted by `String`, `GoString`,
 JSON and text marshalling, so a dump of a parsed workflow cannot print it
 (tested). Fuzz target `FuzzParse`, seeded from `workflow/testdata/seeds`.
+
+## `plan`: triggers, matrix and job order
+
+`github.com/go-vcs/actions/plan` decides what a parsed workflow does for an
+event and in which order, and runs nothing.
+
+```go
+pl := plan.New(w, plan.Options{Contexts: ctxs, Mask: []string{token}})
+ev := plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed}
+m := plan.NewEventMeter(ev, pl) // ONE meter per event, whatever the number of workflows
+defer m.Close()
+ok, err := pl.MatchesIn(m, ev)
+err = pl.Resolve()  // or: p, err := plan.Build(w, opts), which is New + Resolve
+fmt.Print(pl) // one deterministic line per job instance
+```
+
+- One `Plan` has ONE work budget (`Limits.MaxWork`, default 16M units). `New` is
+  the only constructor of it, and `Matches`, `Glob`, `Filter`, `Resolve`,
+  `Expand` and `Job.ShouldRun` are methods that all draw on it (the event matches,
+  `MatchesIn`, `GlobIn` and `FilterIn`, take the `EventMeter` of the event
+  instead: no match can be made without one): asking again
+  never buys more work, and a spent budget answers `ErrBudget` with `ok=false`.
+  A job that no plan made has no budget and is refused by `ShouldRun`.
+
+- `Matches` applies `branches`, `tags`, `*-ignore`, `paths`, activity `types`
+  (with GitHub's defaults for `pull_request`), `schedule` and
+  `workflow_dispatch`; `ResolveInputs` checks dispatch inputs (type, choice,
+  required, default).
+- `Glob` and `Filter` implement the GitHub filter syntax (`*`, `**`, `?`, `+`,
+  `[...]`, `!` negation, last match wins). Matching never backtracks without
+  bound: a literal prefix and suffix reject first, a middle with one kind of
+  star runs Cox's single-restart star loop, and a middle with repetitions (or
+  both star kinds) a linear table. A `[...]` class is compiled to a 256-bit set
+  when the pattern is parsed, so a byte is one lookup however many ranges the
+  class has and a unit is the same time everywhere. A class holds ASCII bytes
+  only: a byte above 0x7f in one (`[é]`) is a parse error, not a class that
+  matches nothing. Pattern 1024 bytes, subject 4096 bytes.
+  The work of an EVENT is metered once, whatever the number of workflows
+  (`NewEventMeter`, `Plan.MatchesIn`; a nil or zero meter is an error): `1 MiB +
+  256 units a byte` of event and workflow, at most 2^28 units. A unit is 2.9 ns
+  at most on the reference machine (the star loop, the slowest shape measured;
+  a call costs 12 ns and is charged 6 units), so the ceiling is about 0.8 s of
+  one core there; a hosted runner is 2 to 4 times slower, and spending the whole
+  ceiling took 1.5 to 3.4 s at a load of 60 (`TestRound13CeilingTime`,
+  `TestRound13UnitCostIsAnchored`). A match is
+  charged what it examined, so an ordinary push (200 patterns, 3000 files) costs
+  a few thousand units; what exceeds the meter is refused with `ErrBudget`,
+  never read as "no match". Duplicate filter patterns are removed when the
+  workflow is parsed (`Limits.MaxFilterBytes`, 32 KiB of distinct patterns).
+  Above 3000 changed files the filter is taken as matched and the workflow
+  runs: GitHub cuts the diff at 3000 files and documents that a workflow whose
+  match is not in them does not run, so skipping on a list we were handed whole
+  would be a silent skip.
+- `Build` expands each matrix (`include`, `exclude`, `fromJSON` for the whole
+  matrix, an axis or the entries), orders jobs by `needs` (cycles are named,
+  ties keep declaration order) and resolves `name`, `runs-on`, `fail-fast`,
+  `max-parallel`, `timeout-minutes`. At most 256 combinations per job (checked
+  before they are built, and again after `include`) and 4096 job instances.
+  A matrix that reads `needs` outputs is returned `Deferred`; call `Expand`
+  again once they are known. `Job.ShouldRun(results, contexts)` evaluates `if:`
+  against the results of the needed jobs, with an implied `success()`, on the
+  budget of the plan that made the job.
+- Secrets: the `secrets` context is never read, whatever is passed, and every
+  evaluated string has the `Mask` values replaced by `***`. Errors name inputs
+  and keys, never values (tested on the plan dump, its JSON and the errors).
+
+Where GitHub documents no order, ours is: an object-valued matrix expression
+has its axes sorted by name; keys an `include` entry adds to a new combination
+are sorted. Fuzz targets `FuzzGlob` and `FuzzBuild`.

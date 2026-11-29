@@ -68,6 +68,8 @@ jobs:
       - run: go test ./expr -fuzz '^FuzzTyped$' -fuzztime 15s
       - run: go test ./expr -fuzz '^FuzzEvalCondition$' -fuzztime 15s
       - run: go test ./expr -fuzz '^FuzzTemplate$' -fuzztime 15s
+      - run: go test ./plan -fuzz '^FuzzGlob$' -fuzztime 15s
+      - run: go test ./plan -fuzz '^FuzzBuild$' -fuzztime 15s
 
   # The toolchain is the one go.mod names, so a floor too low to carry the
   # standard library's fixes is a finding here: govulncheck exits 3 on any.

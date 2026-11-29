@@ -382,7 +382,6 @@ type meter struct {
 	used  atomic.Int64
 	limit int64
 	ctx   context.Context
-	ticks atomic.Uint32
 }
 
 // newMeter is the meter of a stand-alone call: Base + PerByte x bytes, at most the ceiling.
@@ -405,11 +404,8 @@ func (m *meter) spend(n int64) error {
 	if m.used.Add(n) > m.limit {
 		return errPlanBudget
 	}
-	if m.ticks.Add(1)&63 == 0 || n >= bigCharge {
-		if err := m.ctx.Err(); err != nil {
-			return fmt.Errorf("plan stopped: %w", err)
-		}
-	}
+	// the deadline is read by the call (gcharge: tick or alive), through a
+	// context that joins the plan's own with this meter's
 	return nil
 }
 

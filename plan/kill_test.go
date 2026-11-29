@@ -160,19 +160,19 @@ func TestEvalMatrixErrors(t *testing.T) {
 
 func TestExpandNoJobsAndEmptyAxis(t *testing.T) {
 	d := &matrixDef{axes: map[string][]any{"a": {1.0}}, order: []string{"a"}, exclude: []map[string]any{{"a": 1.0}}}
-	if _, err := d.expand(10); err == nil || !strings.Contains(err.Error(), "no jobs") {
+	if _, err := d.expand(10, nil); err == nil || !strings.Contains(err.Error(), "no jobs") {
 		t.Errorf("all excluded: %v", err)
 	}
-	if _, err := (&matrixDef{axes: map[string][]any{}}).expand(10); err == nil || !strings.Contains(err.Error(), "no jobs") {
+	if _, err := (&matrixDef{axes: map[string][]any{}}).expand(10, nil); err == nil || !strings.Contains(err.Error(), "no jobs") {
 		t.Errorf("no axes: %v", err)
 	}
 	d = &matrixDef{axes: map[string][]any{"a": {}}, order: []string{"a"}}
-	if _, err := d.expand(10); err == nil || !strings.Contains(err.Error(), "empty") {
+	if _, err := d.expand(10, nil); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Errorf("empty axis: %v", err)
 	}
 	// an exclude entry naming a key the combination lacks does not match it
 	d = &matrixDef{axes: map[string][]any{"a": {1.0}}, order: []string{"a"}, exclude: []map[string]any{{"zz": 1.0}, {"a": 2.0}}}
-	if c, err := d.expand(10); err != nil || len(c) != 1 {
+	if c, err := d.expand(10, nil); err != nil || len(c) != 1 {
 		t.Errorf("%v %v", c, err)
 	}
 }

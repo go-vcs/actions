@@ -149,7 +149,10 @@ func matchesAll(c Combo, entry map[string]any) bool {
 // (added to every combination whose original axis values they agree with, or
 // appended as a combination of their own). The count is checked against max
 // before anything is built, and again after the includes.
-func (d *matrixDef) expand(max int) ([]Combo, error) {
+func (d *matrixDef) expand(max int, spend func(int) error) ([]Combo, error) {
+	if spend == nil {
+		spend = func(int) error { return nil }
+	}
 	total := 1
 	for _, k := range d.order {
 		n := len(d.axes[k])
@@ -166,6 +169,9 @@ func (d *matrixDef) expand(max int) ([]Combo, error) {
 		combos = make([]Combo, 0, total)
 		idx := make([]int, len(d.order))
 		for {
+			if err := spend(len(d.order) + 2); err != nil {
+				return nil, err
+			}
 			c := Combo{Values: make(map[string]any, len(d.order))}
 			for i, k := range d.order {
 				c.set(k, d.axes[k][idx[i]])
@@ -188,6 +194,9 @@ func (d *matrixDef) expand(max int) ([]Combo, error) {
 	for _, c := range combos {
 		drop := false
 		for _, e := range d.exclude {
+			if err := spend(len(e) + 1); err != nil {
+				return nil, err
+			}
 			if len(e) > 0 && matchesAll(c, e) {
 				drop = true
 				break
@@ -202,6 +211,9 @@ func (d *matrixDef) expand(max int) ([]Combo, error) {
 	for _, e := range d.include {
 		hit := false
 		for i := 0; i < original; i++ {
+			if err := spend(len(d.order) + len(e) + 2); err != nil {
+				return nil, err
+			}
 			agree := true
 			for _, k := range d.order {
 				if v, ok := e[k]; ok && !same(combos[i].Values[k], v) {

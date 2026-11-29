@@ -55,6 +55,7 @@ func Matches(w *workflow.Workflow, ev Event) (bool, error) {
 	if len(types) > 0 && ev.Action != "" && !hasString(types, ev.Action) {
 		return false, nil
 	}
+	m := newMatcher()
 	hasBranch := len(cfg.Branches)+len(cfg.BranchesIgnore) > 0
 	hasTag := len(cfg.Tags)+len(cfg.TagsIgnore) > 0
 	ref, isTag := ev.Ref, false
@@ -72,9 +73,9 @@ func Matches(w *workflow.Workflow, ev Event) (bool, error) {
 		var err error
 		switch {
 		case isTag && hasTag:
-			ok, err = refFilter(cfg.Tags, cfg.TagsIgnore, ref)
+			ok, err = refFilter(m, cfg.Tags, cfg.TagsIgnore, ref)
 		case !isTag && hasBranch:
-			ok, err = refFilter(cfg.Branches, cfg.BranchesIgnore, ref)
+			ok, err = refFilter(m, cfg.Branches, cfg.BranchesIgnore, ref)
 		default:
 			// the other kind of ref is filtered and this one is not: no run;
 			// no filter at all: run
@@ -87,15 +88,15 @@ func Matches(w *workflow.Workflow, ev Event) (bool, error) {
 	if isTag || ev.Files == nil || len(cfg.Paths)+len(cfg.PathsIgnore) == 0 {
 		return true, nil
 	}
-	return pathsMatch(cfg, ev.Files)
+	return pathsMatch(m, cfg, ev.Files)
 }
 
-func refFilter(pos, ignore []string, ref string) (bool, error) {
+func refFilter(m *matcher, pos, ignore []string, ref string) (bool, error) {
 	if len(pos) > 0 {
-		return Filter(pos, ref)
+		return m.filter(pos, ref)
 	}
 	for _, p := range ignore {
-		ok, err := Glob(p, ref)
+		ok, err := m.glob(p, ref)
 		if err != nil {
 			return false, err
 		}
@@ -109,13 +110,13 @@ func refFilter(pos, ignore []string, ref string) (bool, error) {
 // pathsMatch: with paths, at least one changed file must pass the filter; with
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
-func pathsMatch(cfg *workflow.Event, files []string) (bool, error) {
+func pathsMatch(m *matcher, cfg *workflow.Event, files []string) (bool, error) {
 	if len(files) > MaxFiles {
 		return false, fmt.Errorf("more than %d changed files", MaxFiles)
 	}
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {
-			ok, err := Filter(cfg.Paths, f)
+			ok, err := m.filter(cfg.Paths, f)
 			if err != nil {
 				return false, err
 			}
@@ -126,7 +127,7 @@ func pathsMatch(cfg *workflow.Event, files []string) (bool, error) {
 		}
 		escapes := true
 		for _, p := range cfg.PathsIgnore {
-			ok, err := Glob(p, f)
+			ok, err := m.glob(p, f)
 			if err != nil {
 				return false, err
 			}

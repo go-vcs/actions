@@ -89,6 +89,7 @@ func (t *Template) Eval(env *Env) (any, error) {
 	}
 	lim := env.Limits.withDefaults()
 	ev := &evaluator{env: env, lim: lim} // one work budget for the whole template
+	defer func() { env.spent(ev.work) }()
 	var sb strings.Builder
 	for _, p := range t.parts {
 		if p.node == nil {
@@ -163,6 +164,48 @@ func (t *Template) HasStatusCheck() bool {
 	for _, p := range t.parts {
 		if p.node != nil && callsStatus(p.node) {
 			return true
+		}
+	}
+	return false
+}
+
+// Reads reports whether the template names the context (matched like an
+// expression does, ASCII case-insensitively): a name inside a string literal
+// is not a read.
+func (t *Template) Reads(context string) bool {
+	for _, p := range t.parts {
+		if p.node != nil && readsContext(p.node, context) {
+			return true
+		}
+	}
+	return false
+}
+
+func readsContext(n Node, name string) bool {
+	switch n := n.(type) {
+	case varNode:
+		return asciiEqualFold(n.name, name)
+	case callNode:
+		for _, a := range n.args {
+			if readsContext(a, name) {
+				return true
+			}
+		}
+	case propNode:
+		return readsContext(n.recv, name)
+	case indexNode:
+		return readsContext(n.recv, name) || readsContext(n.idx, name)
+	case starNode:
+		return readsContext(n.recv, name)
+	case notNode:
+		return readsContext(n.x, name)
+	case cmpNode:
+		return readsContext(n.l, name) || readsContext(n.r, name)
+	case logicNode:
+		for _, o := range n.ops {
+			if readsContext(o, name) {
+				return true
+			}
 		}
 	}
 	return false

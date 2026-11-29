@@ -506,7 +506,13 @@ func FuzzBuild(f *testing.F) {
 		if err != nil {
 			return
 		}
-		_ = p.String()
+		if len(p.Jobs) > (Limits{}).withDefaults().MaxJobs {
+			t.Fatalf("%d jobs", len(p.Jobs))
+		}
+		again, err := Build(w, Options{})
+		if err != nil || again.String() != p.String() {
+			t.Fatalf("a second build differs: %v", err)
+		}
 		for _, j := range p.Jobs {
 			_, _ = j.ShouldRun(nil, Options{})
 		}

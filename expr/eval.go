@@ -163,6 +163,22 @@ type Env struct {
 	// repository). The limits on abandoned hashFiles calls are counted per
 	// Tenant, so one tenant's stalled filer cannot refuse another's calls.
 	Tenant any
+	// Work, when set, receives the work each evaluation spent (also one that
+	// was refused), ADDED to it. With Limits.MaxWork set to what is left, a
+	// caller makes one budget out of many evaluations.
+	Work *int
+}
+
+// spent adds an evaluation's work to env.Work, saturating.
+func (e *Env) spent(w int) {
+	if e.Work == nil || w <= 0 {
+		return
+	}
+	if w > math.MaxInt-*e.Work || *e.Work < 0 {
+		*e.Work = math.MaxInt
+		return
+	}
+	*e.Work += w
 }
 
 // context finds a context by name, ASCII case-insensitively. The table is
@@ -431,6 +447,7 @@ func Eval(n Node, env *Env) (any, error) {
 	}
 	ev := evaluator{env: env, lim: env.Limits.withDefaults()}
 	v, err := ev.eval(n)
+	env.spent(ev.work)
 	if err != nil {
 		return nil, err
 	}

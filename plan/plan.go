@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,10 +14,17 @@ import (
 type Limits struct {
 	MaxMatrix int // combinations per job (GitHub: 256)
 	MaxJobs   int // job instances per plan
-	Expr      expr.Limits
+	// MaxWork is the work of the WHOLE plan (default 16M units): template
+	// parses, evaluations, strings built and values copied, however many jobs,
+	// labels and combinations multiply them.
+	MaxWork int
+	Expr    expr.Limits
 }
 
 func (l Limits) withDefaults() Limits {
+	if l.MaxWork <= 0 {
+		l.MaxWork = 1 << 24
+	}
 	if l.MaxMatrix <= 0 {
 		l.MaxMatrix = 256
 	}
@@ -51,34 +59,7 @@ func (o Options) contexts() map[string]any {
 	return c
 }
 
-func (o Options) mask(s string) string {
-	for _, m := range o.Mask {
-		if m != "" {
-			s = strings.ReplaceAll(s, m, masked)
-		}
-	}
-	return s
-}
-
-func (o Options) maskValue(v any) any {
-	switch x := v.(type) {
-	case string:
-		return o.mask(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = o.maskValue(e)
-		}
-		return out
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, e := range x {
-			out[o.mask(k)] = o.maskValue(e)
-		}
-		return out
-	}
-	return v
-}
+func (o Options) mask(s string) string { return maskString(o.Mask, s) }
 
 // Job is one job instance: a job of the workflow, or one combination of its
 // matrix. Expression-valued fields are resolved; the steps, env and the rest
@@ -119,9 +100,14 @@ func Build(w *workflow.Workflow, opt Options) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Plan{Workflow: opt.mask(w.Name)}
+	b := newBudget(opt) // one budget for the whole workflow
+	name, err := b.mask(w.Name)
+	if err != nil {
+		return nil, err
+	}
+	p := &Plan{Workflow: name}
 	for _, id := range orderByLevel(w, level) {
-		jobs, err := Expand(w, id, opt)
+		jobs, err := expand(w, id, opt, b)
 		if err != nil {
 			return nil, err
 		}
@@ -204,46 +190,50 @@ func orderByLevel(w *workflow.Workflow, level map[string]int) []string {
 // field resolved. It is the call to repeat for a Deferred job once the outputs
 // it waited for are in opt.Contexts["needs"].
 func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
+	return expand(w, id, opt, newBudget(opt))
+}
+
+// expand is Expand under a budget the caller owns: Build gives every job the
+// same one.
+func expand(w *workflow.Workflow, id string, opt Options, b *budget) ([]*Job, error) {
 	src := w.Jobs[id]
 	if src == nil {
 		return nil, fmt.Errorf("unknown job %q", id)
 	}
-	lim := opt.Limits.withDefaults()
-	base := opt.contexts()
-	env := func(c map[string]any) *expr.Env { return &expr.Env{Contexts: c, Limits: lim.Expr} }
-	evalT := func(c map[string]any, s string) (any, error) {
-		t, err := expr.ParseTemplate(s, lim.Expr)
-		if err != nil {
-			return nil, err
-		}
-		return t.Eval(env(c))
+	lim := b.lim
+	base, err := b.contexts(opt)
+	if err != nil {
+		return nil, err
 	}
+	evalBase := func(s string) (any, error) { return b.eval(base, s) }
 
 	var combos []Combo
 	deferred := false
 	failFast, maxParallel := true, 0
 	if src.Strategy != nil && src.Strategy.Matrix != nil {
 		m := src.Strategy.Matrix
-		def, err := evalMatrix(m, func(s string) (any, error) { return evalT(base, s) })
+		def, err := evalMatrix(m, evalBase)
 		if err != nil {
-			if readsNeeds(m) && base["needs"] == nil {
+			// outputs not known yet, only when the matrix READS them (parsed, not
+			// searched as text) and the plan has none
+			if !errors.Is(err, errPlanBudget) && base["needs"] == nil && b.readsNeeds(m) {
 				deferred = true
 			} else {
-				return nil, fmt.Errorf("job %q: %w", id, err)
+				return nil, b.wrap(fmt.Sprintf("job %q: ", id), err)
 			}
-		} else if combos, err = def.expand(lim.MaxMatrix); err != nil {
-			return nil, fmt.Errorf("job %q: %w", id, err)
+		} else if combos, err = def.expand(lim.MaxMatrix, b.spend); err != nil {
+			return nil, b.wrap(fmt.Sprintf("job %q: ", id), err)
 		}
 	}
 	if src.Strategy != nil {
 		var err error
-		if failFast, err = boolField(src.Strategy.FailFast, true, func(s string) (any, error) { return evalT(base, s) }); err != nil {
-			return nil, fmt.Errorf("job %q: fail-fast: %w", id, err)
+		if failFast, err = boolField(src.Strategy.FailFast, true, evalBase); err != nil {
+			return nil, b.wrap(fmt.Sprintf("job %q: fail-fast: ", id), err)
 		}
 		if s := src.Strategy.MaxParallel; s != "" {
-			v, err := evalT(base, s)
+			v, err := evalBase(s)
 			if err != nil {
-				return nil, fmt.Errorf("job %q: max-parallel: %w", id, err)
+				return nil, b.wrap(fmt.Sprintf("job %q: max-parallel: ", id), err)
 			}
 			n, ok := v.(float64)
 			if !ok && v != nil {
@@ -256,7 +246,11 @@ func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
 		}
 	}
 	if deferred {
-		return []*Job{{ID: id, Key: id, Name: opt.mask(id), Needs: src.Needs, If: src.If, Index: 0, Total: 0,
+		mid, err := b.mask(id)
+		if err != nil {
+			return nil, err
+		}
+		return []*Job{{ID: id, Key: id, Name: mid, Needs: src.Needs, If: src.If, Index: 0, Total: 0,
 			FailFast: failFast, MaxParallel: maxParallel, TimeoutMinutes: 360, Deferred: true, Source: src}}, nil
 	}
 	if len(combos) == 0 {
@@ -264,7 +258,10 @@ func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
 	}
 	out := make([]*Job, 0, len(combos))
 	for i, c := range combos {
-		ctx := opt.contexts()
+		ctx, err := b.contexts(opt)
+		if err != nil {
+			return nil, err
+		}
 		var matrix any
 		if len(c.Keys) > 0 {
 			matrix = c.Values
@@ -273,42 +270,65 @@ func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
 		ctx["strategy"] = map[string]any{
 			"fail-fast": failFast, "job-index": float64(i), "job-total": float64(len(combos)), "max-parallel": float64(maxParallel),
 		}
+		needsCost := 1
+		for _, n := range src.Needs {
+			needsCost += len(n) + 1
+		}
+		if err := b.spend(needsCost); err != nil {
+			return nil, err
+		}
 		j := &Job{
 			ID: id, Key: id, Needs: append([]string(nil), src.Needs...), If: src.If, Index: i, Total: len(combos),
-			FailFast: failFast, MaxParallel: maxParallel, RunsOnGroup: opt.mask(src.RunsOnGroup), Source: src,
+			FailFast: failFast, MaxParallel: maxParallel, Source: src,
+		}
+		if j.RunsOnGroup, err = b.mask(src.RunsOnGroup); err != nil {
+			return nil, err
 		}
 		if len(c.Keys) > 0 {
 			j.Key = id + "/" + strconv.Itoa(i)
-			j.MatrixKeys = append([]string(nil), c.Keys...)
-			j.Matrix = opt.maskValue(c.Values).(map[string]any)
+			mv, err := b.maskValue(c.Values)
+			if err != nil {
+				return nil, b.wrap(fmt.Sprintf("job %q: matrix: ", id), err)
+			}
+			j.Matrix, _ = mv.(map[string]any)
+			j.MatrixKeys = make([]string, len(c.Keys))
+			for k, key := range c.Keys {
+				if j.MatrixKeys[k], err = b.mask(key); err != nil {
+					return nil, err
+				}
+			}
 		}
-		ev := func(s string) (any, error) { return evalT(ctx, s) }
-		var err error
-		if j.Name, err = jobName(src, id, c, ev, opt); err != nil {
-			return nil, fmt.Errorf("job %q: name: %w", id, err)
+		ev := func(s string) (any, error) { return b.eval(ctx, s) }
+		if j.Name, err = jobName(b, src, id, c, ev); err != nil {
+			return nil, b.wrap(fmt.Sprintf("job %q: name: ", id), err)
 		}
 		for _, l := range src.RunsOn {
-			v, err := evalT(ctx, l)
+			v, err := ev(l)
 			if err != nil {
-				return nil, fmt.Errorf("job %q: runs-on: %w", id, err)
+				return nil, b.wrap(fmt.Sprintf("job %q: runs-on: ", id), err)
 			}
-			switch x := v.(type) {
-			case []any:
-				for _, e := range x {
-					j.RunsOn = append(j.RunsOn, opt.mask(expr.ToString(e)))
+			var vals []any
+			if x, ok := v.([]any); ok {
+				vals = x
+			} else {
+				vals = []any{v}
+			}
+			for _, e := range vals {
+				s, err := b.mask(expr.ToString(e))
+				if err != nil {
+					return nil, err
 				}
-			default:
-				j.RunsOn = append(j.RunsOn, opt.mask(expr.ToString(x)))
+				j.RunsOn = append(j.RunsOn, s)
 			}
 		}
 		if j.ContinueOnError, err = boolField(src.ContinueOnError, false, ev); err != nil {
-			return nil, fmt.Errorf("job %q: continue-on-error: %w", id, err)
+			return nil, b.wrap(fmt.Sprintf("job %q: continue-on-error: ", id), err)
 		}
 		j.TimeoutMinutes = 360
 		if s := src.TimeoutMinutes; s != "" {
 			v, err := ev(s)
 			if err != nil {
-				return nil, fmt.Errorf("job %q: timeout-minutes: %w", id, err)
+				return nil, b.wrap(fmt.Sprintf("job %q: timeout-minutes: ", id), err)
 			}
 			n := expr.ToNumber(v)
 			if n != n || n <= 0 || n > 35791394 {
@@ -323,35 +343,38 @@ func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
 
 // readsNeeds reports whether a matrix expression mentions the needs context:
 // only then can a failure mean "outputs not known yet" rather than "wrong".
-func readsNeeds(m *workflow.Matrix) bool {
+func (b *budget) readsNeeds(m *workflow.Matrix) bool {
 	srcs := []string{m.Expr, m.IncludeExpr, m.ExcludeExpr}
 	for _, e := range m.AxisExprs {
 		srcs = append(srcs, e)
 	}
-	for _, s := range srcs {
-		if strings.Contains(s, "needs") {
-			return true
-		}
-	}
-	return false
+	return b.reads("needs", srcs...)
 }
 
-func jobName(src *workflow.Job, id string, c Combo, ev func(string) (any, error), opt Options) (string, error) {
+func jobName(b *budget, src *workflow.Job, id string, c Combo, ev func(string) (any, error)) (string, error) {
 	if src.Name != "" {
 		v, err := ev(src.Name)
 		if err != nil {
 			return "", err
 		}
-		return opt.mask(expr.ToString(v)), nil
+		return b.mask(expr.ToString(v))
 	}
 	if len(c.Keys) == 0 {
-		return opt.mask(id), nil
+		return b.mask(id)
 	}
 	parts := make([]string, len(c.Keys))
+	total := len(id) + 3
 	for i, k := range c.Keys {
 		parts[i] = expr.ToString(c.Values[k])
+		total += len(parts[i]) + 2
+		if total > maxName {
+			return "", fmt.Errorf("the default name is longer than %d bytes", maxName)
+		}
 	}
-	return opt.mask(id + " (" + strings.Join(parts, ", ") + ")"), nil
+	if err := b.spend(total); err != nil {
+		return "", err
+	}
+	return b.mask(id + " (" + strings.Join(parts, ", ") + ")")
 }
 
 // boolField resolves a true/false/expression field; empty gives def.

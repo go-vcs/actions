@@ -125,3 +125,15 @@ jobs:
 		}
 	}
 }
+
+// An unmasked number or flag is returned as it is, without formatting it to
+// text: the fast path allocates nothing, the slow one formats the value.
+func TestMaskDeepScalarFastPathAllocatesNothing(t *testing.T) {
+	b := newBudget(Options{})
+	if n := testing.AllocsPerRun(100, func() {
+		b.maskDeep(float64(1.5), 0)
+		b.maskDeep(true, 0)
+	}); n != 0 {
+		t.Errorf("%v allocations for an unmasked number and flag", n)
+	}
+}

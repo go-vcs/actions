@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -226,6 +227,9 @@ func (b *budget) condition(s string) (*expr.Template, error) {
 	return t, nil
 }
 
+// litMax is the longest text taken as its own value without an evaluation.
+const litMax = 4096
+
 // eval evaluates the template s over the contexts c, within what the plan has
 // left: the evaluation's own limit is the remainder, and its work is added to
 // the plan's.
@@ -233,6 +237,19 @@ func (b *budget) eval(c map[string]any, s string) (any, error) {
 	t, err := b.template(s)
 	if err != nil {
 		return nil, err
+	}
+	// a text with no expression is its own value, at no work: what an
+	// evaluation would return, without its environment (the plan's budget is
+	// still checked, and the tick still counted)
+	if lit, ok := t.Literal(); ok && len(lit) <= litMax && (b.lim.Expr.MaxResult <= 0 || len(lit) <= b.lim.Expr.MaxResult) {
+		b.c.mu.Lock()
+		left := b.lim.MaxWork - b.c.used
+		b.c.mu.Unlock()
+		if left <= 0 {
+			panic(stop{errPlanBudget})
+		}
+		b.tick()
+		return lit, nil
 	}
 	env := b.env(c)
 	v, err := t.Eval(env)
@@ -316,6 +333,39 @@ func (b *budget) mask(s string) string {
 	return b.ac.mask(s)
 }
 
+// maskScalarMap is maskValue for a map of scalars when nothing is masked: the
+// map itself is the answer (the caller owns it), and the units charged are
+// those maskDeep charges for the map, its keys and its values.
+func (b *budget) maskScalarMap(m map[string]any) (map[string]any, bool) {
+	if !b.ac.empty() {
+		return nil, false
+	}
+	for _, v := range m {
+		switch v.(type) {
+		case string, float64, bool, nil:
+		default:
+			return nil, false
+		}
+	}
+	b.charge(1)              // the map
+	b.retain(48 + 48*len(m)) // its table
+	b.charge(2*len(m) + 1)   // sortedKeys: a mask a key, then the sort
+	for k, v := range m {
+		b.retain(len(k) + 16)
+		b.charge(1) // mask(k)
+		b.charge(1) // the value
+		switch x := v.(type) {
+		case string:
+			b.retain(len(x) + 16)
+			b.charge(1) // mask(x)
+		case float64, bool:
+			b.retain(16)
+			b.charge(1)
+		}
+	}
+	return m, true
+}
+
 func (b *budget) maskValue(v any) any { return b.maskDeep(v, 0) }
 
 func (b *budget) maskDeep(v any, depth int) any {
@@ -330,6 +380,10 @@ func (b *budget) maskDeep(v any, depth int) any {
 	case float64, bool:
 		// a number or a flag is a value too: a masked "123" must not survive as 123
 		b.retain(16)
+		if b.ac.empty() { // nothing to hide: mask would charge 1 and return the text
+			b.charge(1)
+			return v
+		}
 		s := expr.ToString(x)
 		if m := b.mask(s); m != s {
 			return m
@@ -358,6 +412,18 @@ func (b *budget) maskDeep(v any, depth int) any {
 
 // sortedKeys orders the keys of m by their masked form, ties by the raw key.
 func (b *budget) sortedKeys(m map[string]any) []string {
+	if b.ac.empty() { // nothing is masked: the masked form is the raw one
+		// both charges first: a map the budget cannot pay for is refused before
+		// it is copied or sorted
+		b.charge(len(m)) // what mask charges for each key
+		b.charge(len(m) + 1)
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		slices.Sort(out)
+		return out
+	}
 	type kk struct{ masked, raw string }
 	pairs := make([]kk, 0, len(m))
 	for k := range m {

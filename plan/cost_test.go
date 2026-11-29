@@ -200,7 +200,13 @@ func TestCostPerChargedUnit(t *testing.T) {
 // FuzzCost plans generated workflows, against a pattern-rich event, and asserts
 // the same bounds: a path that does uncharged work is found by whatever input
 // reaches it.
-func FuzzCost(f *testing.F) {
+func FuzzCost(f *testing.F) { fuzzCost(f, Options{Mask: []string{"a", "sekret"}}) }
+
+// FuzzCostUnmasked is the same with no mask: the planner takes its fast paths
+// there, which the masked run never reaches.
+func FuzzCostUnmasked(f *testing.F) { fuzzCost(f, Options{}) }
+
+func fuzzCost(f *testing.F, opt Options) {
 	skipTiming(f)
 	for _, s := range benignScenarios(f) {
 		f.Add([]byte(s.src))
@@ -214,7 +220,7 @@ func FuzzCost(f *testing.F) {
 		if err != nil {
 			return
 		}
-		c := measureRun(w, ev, Options{Mask: []string{"a", "sekret"}})
+		c := measureRun(w, ev, opt)
 		if c.err != nil && !errors.Is(c.err, ErrBudget) {
 			c.err = nil // an invalid generated workflow (bad if:, matrix) is refused for its own reasons
 		}

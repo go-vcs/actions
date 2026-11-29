@@ -29,7 +29,7 @@ const (
 	allocPerUnit = 8        // per charged unit (benign: well under 1; the per-alias template parse was ~25)
 
 	nsFixed   = 50 * time.Millisecond // scheduling and GC noise, a loaded runner
-	nsPerIn   = 4000                  // ns per input byte (measured <= 170)
+	nsPerIn   = 100                   // ns per input byte (measured ~25: 4x)
 	nsPerUnit = 200                   // ns per charged unit (measured <= 15 on large documents)
 )
 

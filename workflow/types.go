@@ -9,6 +9,9 @@ package workflow
 
 // Workflow is a parsed workflow file.
 type Workflow struct {
+	// Size is the byte length of the YAML text the workflow was parsed from: the
+	// unit a planner scales its work budget by (0 for a hand-built workflow).
+	Size        int
 	Name        string
 	RunName     string
 	On          map[string]*Event // keyed by event name (push, pull_request, ...)

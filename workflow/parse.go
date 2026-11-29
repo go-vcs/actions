@@ -28,6 +28,7 @@ type Limits struct {
 	MaxSteps         int // steps per job (default 1000)
 	MaxMatrixAxes    int // axes per matrix (default 32)
 	MaxAxisValues    int // values per axis, include or exclude entries (default 1000)
+	MaxNeeds         int // entries of one needs list (default 256: a job cannot need more jobs than a workflow has)
 	Expr             expr.Limits
 }
 
@@ -36,6 +37,7 @@ func DefaultLimits() Limits {
 	return Limits{
 		MaxBytes: 256 << 10, MaxExpandedBytes: 2 << 20, MaxDepth: 64, MaxNodes: 100000, MaxScalar: 256 << 10,
 		MaxJobs: 256, MaxSteps: 1000, MaxMatrixAxes: 32, MaxAxisValues: 1000,
+		MaxNeeds: 256,
 	}
 }
 
@@ -55,6 +57,7 @@ func (l Limits) withDefaults() Limits {
 	set(&l.MaxSteps, d.MaxSteps)
 	set(&l.MaxMatrixAxes, d.MaxMatrixAxes)
 	set(&l.MaxAxisValues, d.MaxAxisValues)
+	set(&l.MaxNeeds, d.MaxNeeds)
 	return l
 }
 
@@ -141,7 +144,11 @@ func (p *parser) parse(data []byte) (*Workflow, error) {
 	if len(doc.Content) > 0 {
 		root = doc.Content[0]
 	}
-	return p.workflow(root)
+	w, err := p.workflow(root)
+	if w != nil {
+		w.Size = len(data)
+	}
+	return w, err
 }
 
 const maxYAMLErr = 120
@@ -465,9 +472,13 @@ func (p *parser) on(w *Workflow, n *yaml.Node) error {
 		return err
 	}
 	w.On = map[string]*Event{}
-	add := func(name string, e *Event) {
+	add := func(name string, e *Event) error {
+		if len(name) > MaxEventName {
+			return errAt(n, "event name longer than %d bytes", MaxEventName)
+		}
 		w.On[name] = e
 		w.OnOrder = append(w.OnOrder, name)
+		return nil
 	}
 	switch n.Kind {
 	case yaml.ScalarNode, yaml.SequenceNode:
@@ -482,7 +493,9 @@ func (p *parser) on(w *Workflow, n *yaml.Node) error {
 			if _, dup := w.On[nm]; dup {
 				return errAt(n, "event %q listed twice", nm)
 			}
-			add(nm, &Event{Line: n.Line})
+			if err := add(nm, &Event{Line: n.Line}); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -495,10 +508,15 @@ func (p *parser) on(w *Workflow, n *yaml.Node) error {
 		if err != nil {
 			return err
 		}
-		add(kv.key, e)
+		if err := add(kv.key, e); err != nil {
+			return err
+		}
 	}
 	return nil
 }
+
+// MaxEventName bounds the name of a trigger event (GitHub's longest is 31).
+const MaxEventName = 64
 
 var cronRe = regexp.MustCompile(`^[0-9*/,\-A-Za-z?LW#]+$`)
 
@@ -763,6 +781,9 @@ func (p *parser) job(id string, n *yaml.Node) (*Job, error) {
 			err = p.runsOn(j, kv.val)
 		case "needs":
 			j.Needs, err = p.strList(kv.val, 4, "needs")
+			if err == nil && len(j.Needs) > p.lim.MaxNeeds {
+				err = errAt(kv.val, "more than %d entries in needs", p.lim.MaxNeeds)
+			}
 		case "if":
 			j.If, err = p.scalar(kv.val, 4, "if")
 			if err == nil && j.If != "" {

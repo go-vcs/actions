@@ -1,7 +1,11 @@
 package plan
 
 import (
+	"encoding/json"
+	"fmt"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/go-vcs/actions/expr"
@@ -135,5 +139,121 @@ func TestMaskDeepScalarFastPathAllocatesNothing(t *testing.T) {
 		b.maskDeep(true, 0)
 	}); n != 0 {
 		t.Errorf("%v allocations for an unmasked number and flag", n)
+	}
+}
+
+// Review of #10 (S1, S2): a budget that cannot pay is refused before the work
+// is done. A copy or a sort of a large map allocates megabytes; the refusal
+// must not.
+func allocatedBy(f func()) (bytes uint64, refused bool) {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(stop); !ok {
+					panic(r)
+				}
+				refused = true
+			}
+		}()
+		f()
+	}()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc, refused
+}
+
+func bigKeys(n int) map[string]any {
+	m := make(map[string]any, n)
+	for i := 0; i < n; i++ {
+		m[fmt.Sprintf("%s%07d", strings.Repeat("p", 40), i)] = 1.0
+	}
+	return m
+}
+
+func TestSortedKeysRefusesBeforeCopying(t *testing.T) {
+	m := bigKeys(1 << 16) // copying the keys alone is 1 MiB
+	b := newBudget(Options{})
+	b.c.used = b.lim.MaxWork
+	n, refused := allocatedBy(func() { b.sortedKeys(m) })
+	if !refused || n > 64<<10 {
+		t.Errorf("refused=%v after allocating %d bytes", refused, n)
+	}
+}
+
+func TestExcludeEntryRefusedBeforeItIsSorted(t *testing.T) {
+	m := bigKeys(1 << 16)
+	def := &matrixDef{order: []string{"a"}, axes: map[string][]any{"a": {1.0}}, exclude: []map[string]any{m}}
+	b := newBudget(Options{})
+	b.c.used = b.lim.MaxWork - 8 // the combination is paid, the exclude entry is not
+	n, refused := allocatedBy(func() { def.expand(256, b) })
+	if !refused || n > 64<<10 {
+		t.Errorf("refused=%v after allocating %d bytes", refused, n)
+	}
+}
+
+// A literal text is as long as the evaluator would let it be.
+func TestLiteralPathHonoursMaxResult(t *testing.T) {
+	var o Options
+	o.Limits.Expr.MaxResult = 10
+	b := newBudget(o)
+	if _, err := b.eval(map[string]any{}, strings.Repeat("a", 20)); err == nil {
+		t.Error("a literal longer than MaxResult was returned")
+	}
+	if v, err := b.eval(map[string]any{}, "short"); err != nil || v != "short" {
+		t.Errorf("a short literal: %v, %v", v, err)
+	}
+}
+
+// Keys that mask alike are one key, on the scan (few keys) and on the map
+// (more than 32, which include entries reach).
+func TestMaskedKeysAreOne(t *testing.T) {
+	for _, n := range []int{2, 32, 33, 60} {
+		var keys, mask []string
+		for i := 0; i < n; i++ {
+			keys = append(keys, fmt.Sprintf("sek%02d: 1", i))
+			mask = append(mask, fmt.Sprintf("sek%02d", i))
+		}
+		src := "on: push\njobs:\n  a:\n    runs-on: x\n    strategy:\n      matrix:\n        os: [l]\n        include:\n          - {" + strings.Join(keys, ", ") + "}\n    steps: [{run: a}]\n"
+		w, err := workflow.Parse([]byte(src), workflow.DefaultLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := New(w, Options{Mask: mask})
+		if err := p.Resolve(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(p.Jobs[0].MatrixKeys, ","); got != "os,***" || len(p.Jobs[0].Matrix) != 2 {
+			t.Errorf("%d keys: MatrixKeys %s, Matrix of %d", n, got, len(p.Jobs[0].Matrix))
+		}
+	}
+}
+
+// A job's Matrix is its own: not another instance's, not the workflow's.
+func TestJobMatrixIsNotShared(t *testing.T) {
+	src := "on: push\njobs:\n  a:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [linux, mac]\n        v: [1, 2]\n    steps: [{run: a}]\n"
+	w, err := workflow.Parse([]byte(src), workflow.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(w, Options{})
+	if err := p.Resolve(); err != nil {
+		t.Fatal(err)
+	}
+	axes, _ := json.Marshal(w.Jobs["a"].Strategy.Matrix)
+	seen := map[uintptr]string{}
+	for _, j := range p.Jobs {
+		ptr := reflect.ValueOf(j.Matrix).Pointer()
+		if o, dup := seen[ptr]; dup {
+			t.Errorf("%s and %s share one Matrix map", o, j.Key)
+		}
+		seen[ptr] = j.Key
+	}
+	for _, j := range p.Jobs {
+		j.Matrix["added"] = "EDITED"
+	}
+	if after, _ := json.Marshal(w.Jobs["a"].Strategy.Matrix); string(after) != string(axes) {
+		t.Errorf("editing Job.Matrix changed the workflow's matrix")
 	}
 }

@@ -247,15 +247,17 @@ func (d *matrixDef) expand(max int, b *budget) ([]Combo, error) {
 			}
 		}
 	}
+	// the keys of an entry are sorted once, and only after its first charge: an
+	// entry the budget cannot pay for is refused before it is touched
 	exKeys := make([][]string, len(d.exclude))
-	for i, e := range d.exclude {
-		exKeys[i] = slices.Sorted(maps.Keys(e))
-	}
 	kept := combos[:0:0]
 	for _, c := range combos {
 		drop := false
 		for i, e := range d.exclude {
 			spend(len(e) + 1)
+			if exKeys[i] == nil {
+				exKeys[i] = slices.Sorted(maps.Keys(e))
+			}
 			if len(e) > 0 && b.matchesAll(c, e, exKeys[i]) {
 				drop = true
 				break

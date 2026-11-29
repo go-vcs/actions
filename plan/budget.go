@@ -413,13 +413,15 @@ func (b *budget) maskDeep(v any, depth int) any {
 // sortedKeys orders the keys of m by their masked form, ties by the raw key.
 func (b *budget) sortedKeys(m map[string]any) []string {
 	if b.ac.empty() { // nothing is masked: the masked form is the raw one
+		// both charges first: a map the budget cannot pay for is refused before
+		// it is copied or sorted
+		b.charge(len(m)) // what mask charges for each key
+		b.charge(len(m) + 1)
 		out := make([]string, 0, len(m))
 		for k := range m {
 			out = append(out, k)
 		}
 		slices.Sort(out)
-		b.charge(len(out)) // what mask charges for each key
-		b.charge(len(out) + 1)
 		return out
 	}
 	type kk struct{ masked, raw string }

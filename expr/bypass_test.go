@@ -86,7 +86,8 @@ func TestBypassStringComparisonsAreCharged(t *testing.T) {
 }
 
 func TestBypassTypedContextsAreCopiedOnce(t *testing.T) {
-	big := make([]string, 1<<20)
+	// 256k strings: typed values are charged by their bytes, 16 each
+	big := make([]string, 1<<18)
 	env := &Env{Contexts: map[string]any{"github": map[string]any{"a": big}, "env": map[string][]string{"x": big}}}
 	src := strings.Repeat("github.a[7]||env.x[3]||", 100) + "1"
 	withMemLimit(t, func() {

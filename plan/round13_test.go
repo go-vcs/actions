@@ -182,7 +182,8 @@ func TestRound13CeilingTime(t *testing.T) {
 			start := time.Now()
 			func() {
 				defer func() { _ = recover() }() // stop{errPlanBudget} when the meter is spent
-				for {
+				// ends by itself, by the clock, if the meter stops counting or refusing
+				for i := 0; m.Spent() <= EventCeiling/16 && (i&63 != 63 || time.Since(start) < 10*time.Second); i++ {
 					bb.glob(c.pat, c.name)
 				}
 			}()

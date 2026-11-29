@@ -55,14 +55,14 @@ const MaxEventBytes = 16 << 20
 
 func (p *Plan) matches(m *budget, ev Event) (bool, error) {
 	size := len(ev.Name) + len(ev.Ref) + len(ev.BaseRef) + len(ev.Action) + len(ev.Cron)
+	if size > MaxEventBytes { // the fixed fields alone; the paths are checked as they are added
+		return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
+	}
 	for _, f := range ev.Files {
 		size += len(f)
 		if size > MaxEventBytes {
 			return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
 		}
-	}
-	if size > MaxEventBytes {
-		return false, fmt.Errorf("the event is larger than %d bytes", MaxEventBytes)
 	}
 	cfg, found := p.w.On[ev.Name]
 	if !found {

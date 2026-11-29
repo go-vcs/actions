@@ -132,6 +132,10 @@ func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
 // does more than the table says is refused.
 const filterK = 2
 
+// countLimit is the largest count this platform holds; a variable so a test can
+// lower it to reach the refusal that real inputs would need gigabytes for.
+var countLimit int64 = math.MaxInt
+
 // atomsOf is the compiled form of pattern, compiled once per plan; miss tells
 // the caller it paid for the compile. The compile is not charged here: it is
 // linear in len(pattern) <= MaxPattern, and every caller adds it to its meter.
@@ -173,14 +177,32 @@ func (b *budget) forFilter(patterns, subjects []string) (*budget, error) {
 	for _, s := range subjects {
 		cells += int64(min(len(s), MaxSubject)) + 1 // a longer subject is refused, not matched
 	}
-	need := filterK*(pbytes+weight*cells+int64(len(patterns))*int64(len(subjects))) + 1024
-	if need < 0 || need > math.MaxInt { // wrapped, or more than this platform counts
+	need, ok := filterNeed(pbytes, weight, cells, int64(len(patterns))*int64(len(subjects)), countLimit)
+	if !ok {
 		return nil, errPlanBudget
 	}
 	v := *b
 	v.c = &counter{}
-	v.lim.MaxWork = int(need)
+	v.lim.MaxWork = need
 	return &v, nil
+}
+
+// filterNeed is the meter of a filter call: filterK x (pattern bytes + weight
+// x subject cells + pairs) + 1024; false when it wrapped or is more than maxInt,
+// what this platform counts.
+func filterNeed(pbytes, weight, cells, pairs, maxInt int64) (int, bool) {
+	if pbytes < 0 || weight < 0 || cells < 0 || pairs < 0 {
+		return 0, false
+	}
+	limit := maxInt/filterK - 1024 // the sum below must stay under this
+	if limit < 0 || (weight > 0 && cells > limit/weight) {
+		return 0, false
+	}
+	sum := weight * cells // <= limit
+	if pbytes > limit-sum || pairs > limit-sum-pbytes {
+		return 0, false
+	}
+	return int(filterK*(pbytes+sum+pairs) + 1024), true
 }
 
 // glob matches under the budget: each pattern is compiled once, and a match

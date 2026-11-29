@@ -469,3 +469,60 @@ func TestRound11ChargeIsExactlyTheWork(t *testing.T) {
 		}
 	}
 }
+
+// A workflow built by hand (not parsed) can hold a pattern the parser would
+// have refused: each of the four lists is an error, never a "no match".
+func TestRound11UncompilablePatternIsAnErrorInEveryList(t *testing.T) {
+	for name, cfg := range map[string]*workflow.Event{
+		"branches":        {Branches: []string{"["}},
+		"branches-ignore": {BranchesIgnore: []string{"["}},
+		"paths":           {Paths: []string{"["}},
+		"paths-ignore":    {PathsIgnore: []string{"["}},
+	} {
+		w := &workflow.Workflow{On: map[string]*workflow.Event{"push": cfg}}
+		ok, err := New(w, Options{}).Matches(Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}})
+		if ok || err == nil {
+			t.Errorf("%s: %v %v, want an error", name, ok, err)
+		}
+	}
+}
+
+// The limits are exact: a match given the units it needs is served, and one
+// unit fewer is refused, in the star loop, in the table, and in the budget.
+func TestRound11LimitsAreExact(t *testing.T) {
+	for _, c := range []struct{ pat, name string }{
+		{"*" + strings.Repeat("a", 20) + "b*", strings.Repeat("a", 100)}, // star loop
+		{"[ab]+c[ab]+", strings.Repeat("ab", 20) + "c" + "ba"},           // table
+	} {
+		atoms, _ := compileGlob(c.pat)
+		cp := newCpat(atoms)
+		_, units, over := cp.match(c.name, 1<<40)
+		if over {
+			t.Fatal("over")
+		}
+		if _, u, over := cp.match(c.name, units); over || u != units {
+			t.Errorf("%q: limit = units %d: over %v, %d", c.pat, units, over, u)
+		}
+		if _, _, over := cp.match(c.name, units-1); !over {
+			t.Errorf("%q: one unit under the need was served", c.pat)
+		}
+	}
+	// the star loop alone, steps against its limit
+	atoms, _ := compileGlob("*" + strings.Repeat("a", 20) + "b*")
+	_, steps, _ := coxMatch(atoms, strings.Repeat("a", 100), 1<<40)
+	if _, _, over := coxMatch(atoms, strings.Repeat("a", 100), steps); over {
+		t.Error("steps = limit refused")
+	}
+	if _, _, over := coxMatch(atoms, strings.Repeat("a", 100), steps-1); !over {
+		t.Error("steps over limit served")
+	}
+	// the budget's remainder is the meter's when there is one, the plan's when not
+	b := tb()
+	plain := b.gleft()
+	m, stop := newMeter(b.ctx, 100)
+	defer stop()
+	bb := b.withMeter(m)
+	if bb.gleft() != m.left() || bb.gleft() == plain {
+		t.Errorf("gleft with a meter %d (meter %d, plan %d)", bb.gleft(), m.left(), plain)
+	}
+}

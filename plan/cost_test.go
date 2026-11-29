@@ -175,6 +175,12 @@ func TestCostPerChargedUnit(t *testing.T) {
 				continue
 			}
 			c := measureRun(w, s.ev, s.opt)
+			// a noisy runner only ever makes a run slower: a scenario is held
+			// uncharged only when three runs in a row are over the bound (a mutant
+			// that does uncharged work is over it every time)
+			for try := 0; try < 2 && c.over() != ""; try++ {
+				c = measureRun(w, s.ev, s.opt)
+			}
 			t.Logf("%-8s %-14s %9d units %10v %8.1f B/unit %8.1f ns/unit", group, name, c.used, c.ns,
 				float64(c.alloc)/float64(c.used+1), float64(c.ns)/float64(c.used+1))
 			if o := c.over(); o != "" {

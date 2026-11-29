@@ -275,6 +275,9 @@ func TestTypedContextsAreNormalisedOnce(t *testing.T) {
 	if used := (totalAlloc() - before) >> 20; used > 12 {
 		t.Errorf("%d MiB allocated: the typed map is copied per access", used)
 	}
+	// the budget, not the clock, must be what refuses it: a slow runner (the race
+	// detector) would otherwise reach the default time limit first
+	env.Limits.MaxTime = time.Minute
 	if _, err := Evaluate(strings.Repeat("env.a||", 2900)+"1", env); err == nil || !strings.Contains(err.Error(), "work budget") {
 		t.Errorf("2900 scans of 20000 keys were not refused: %v", err)
 	}

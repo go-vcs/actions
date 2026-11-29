@@ -375,9 +375,8 @@ func (ev *evaluator) eval(n Node) (any, error) {
 					}
 					out = append(out, y...)
 				case map[string]any:
-					if err := ev.charge(4 * len(y)); err != nil {
-						return nil, err
-					}
+					// sorted charges every key byte times the log of the count,
+					// well above the 4 units an element the gather costs
 					ks, err := ev.sorted(y)
 					if err != nil {
 						return nil, err

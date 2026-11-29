@@ -2,6 +2,7 @@ package expr
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"runtime"
 	"strconv"
@@ -51,6 +52,30 @@ func TestRound4TypedMapIsChargedByKeyBytes(t *testing.T) {
 		Contexts: map[string]any{"github": map[string]any{"m": m}},
 	}
 	within(t, "typed map", "github.m", env, 3*time.Second, 8)
+	// many keys: the count (100k) passes the budget (300k), the bytes (6.4M) do
+	// not, and the refusal must come before the map is converted (allocated)
+	many := make(map[string]int32, 100000)
+	for i := 0; i < 100000; i++ {
+		many[strings.Repeat("k", 56)+fmt.Sprintf("%08d", i)] = 1
+	}
+	env = &Env{
+		Limits:   Limits{MaxWork: 300000, MaxTime: time.Hour},
+		Contexts: map[string]any{"github": map[string]any{"m": many}},
+	}
+	within(t, "many keys", "github.m", env, 3*time.Second, 2)
+}
+
+// A []any/map that must be rewritten is refused before the copy, for a map too.
+func TestRound4MapOfAnyIsChargedBeforeTheCopy(t *testing.T) {
+	big := make(map[string]any, 1<<20)
+	for i := 0; i < 1<<20; i++ {
+		big[strconv.Itoa(i)] = i // an int is normalised: the map is rewritten
+	}
+	env := &Env{
+		Limits:   Limits{MaxWork: 1000, MaxTime: time.Hour},
+		Contexts: map[string]any{"github": map[string]any{"m": big}},
+	}
+	within(t, "map[string]any", "github.m", env, 3*time.Second, 8)
 }
 
 // Flattening (`.*`) over a map is charged by the bytes it will allocate, before

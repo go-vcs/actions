@@ -61,7 +61,9 @@ func TestRunRefusals(t *testing.T) {
 		name, mode, load, want string
 		starts                 int
 	}{
-		{"no loadavg", "ok", "", "no such file", 0},
+		// the OS words a missing file its own way ("no such file or directory",
+		// "The system cannot find the file specified."): the path is what is common
+		{"no loadavg", "ok", "", "absent", 0},
 		{"bad loadavg", "ok", "x y z", "invalid syntax", 0},
 		{"load above the limit", "ok", "2.50 1 1 1/1 1", "load 2.50 above 2.00, round skipped", 0},
 		{"the command fails", "fail", "0.1 0 0 1/1 1", "exit status 3", 1},

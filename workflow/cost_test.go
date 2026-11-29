@@ -112,6 +112,7 @@ func reproductions() map[string][]byte {
 }
 
 func TestCostPerChargedUnit(t *testing.T) {
+	skipTiming(t)
 	check := func(group string, docs map[string][]byte) {
 		for name, doc := range docs {
 			c := measure(doc, Limits{})
@@ -136,6 +137,7 @@ func FuzzCost(f *testing.F) {
 		f.Add(d)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		skipTiming(t)
 		if s := measure(data, Limits{}).over(); s != "" {
 			t.Fatalf("work is done that is not charged: %s", s)
 		}

@@ -170,7 +170,21 @@ func (b *budget) charge(n int) {
 	if err := b.spend(n); err != nil {
 		panic(stop{err})
 	}
+	if n >= bigCharge { // one charge this large is more work than 64 small ones
+		b.alive()
+		return
+	}
 	b.tick()
+}
+
+// bigCharge is the charge from which the deadline is looked at every time.
+const bigCharge = 4096
+
+// alive stops the plan when its deadline has passed or it was cancelled.
+func (b *budget) alive() {
+	if err := b.ctx.Err(); err != nil {
+		panic(stop{fmt.Errorf("plan stopped: %w", err)})
+	}
 }
 
 // template parses s once per plan; the parse is charged by its length.

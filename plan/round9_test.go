@@ -214,6 +214,42 @@ func TestRound9TickChecksTheClockEvery64Charges(t *testing.T) {
 	}
 }
 
+// A charge of bigCharge or more looks at the deadline at once, and a match
+// looks at it before every row of its table: a stopped plan does not finish
+// the match it was in.
+func TestRound9StoppedPlanDoesNotFinishAMatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	small := tb()
+	small.ctx = ctx
+	var got error
+	func() {
+		defer guard(&got)
+		small.charge(bigCharge - 1) // below: only the 64th charge looks
+	}()
+	if got != nil {
+		t.Errorf("a small charge looked at the clock: %v", got)
+	}
+	func() {
+		defer guard(&got)
+		small.charge(bigCharge)
+	}()
+	if !errors.Is(got, context.Canceled) {
+		t.Errorf("a big charge did not look at the clock: %v", got)
+	}
+	// the rows: the charge of the match is small, the rows still look
+	rows := tb()
+	rows.ctx = ctx
+	got = nil
+	func() {
+		defer guard(&got)
+		rows.globMatch([]atom{{kind: 'l', lit: 'a'}}, "a")
+	}()
+	if !errors.Is(got, context.Canceled) {
+		t.Errorf("a match went on after the plan was stopped: %v", got)
+	}
+}
+
 // A deadline that passes WHILE a filter works stops it with an error, long
 // before the work would have ended.
 func TestRound9DeadlineStopsWorkInProgress(t *testing.T) {

@@ -227,15 +227,19 @@ func (b *budget) glob(pattern, s string) (bool, error) {
 		panic(stop{errPlanBudget})
 	}
 	b.charge(weight*cells + 1)
-	return globMatch(atoms, s), nil
+	return b.globMatch(atoms, s), nil
 }
 
-func globMatch(atoms []atom, s string) bool {
+// globMatch fills the table row by row and looks at the deadline before each
+// row: a row is at most len(s) x 513 steps, so a stopped plan stops within one
+// row of work, however long the whole match would have been.
+func (b *budget) globMatch(atoms []atom, s string) bool {
 	m := len(s)
 	cur := make([]bool, m+1)
 	next := make([]bool, m+1)
 	cur[0] = true
 	for _, a := range atoms {
+		b.alive()
 		for j := range next {
 			next[j] = false
 		}

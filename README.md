@@ -111,11 +111,21 @@ fmt.Print(pl) // one deterministic line per job instance
   `workflow_dispatch`; `ResolveInputs` checks dispatch inputs (type, choice,
   required, default).
 - `Glob` and `Filter` implement the GitHub filter syntax (`*`, `**`, `?`, `+`,
-  `[...]`, `!` negation, last match wins). Matching is a linear dynamic
-  program, not backtracking: a pattern of 500 stars over 4096 bytes answers at
-  once. Pattern 1024 bytes, subject 4096 bytes, 3000 changed files. Each match
-  is charged to the plan's budget by what it does: the atoms of the pattern
-  (a class of N ranges weighs about N/2) times the cells of the subject.
+  `[...]`, `!` negation, last match wins). Matching never backtracks without
+  bound: a literal prefix and suffix reject first, a middle with one kind of
+  star runs Cox's single-restart star loop, and a middle with repetitions (or
+  both star kinds) a linear table. Pattern 1024 bytes, subject 4096 bytes.
+  The work of an EVENT is metered once, whatever the number of workflows
+  (`NewEventMeter`, `Plan.MatchesIn`): `1 MiB + 256 units a byte` of event and
+  workflow, at most 2^28 units (about half a second of one core). A match is
+  charged what it examined, so an ordinary push (200 patterns, 3000 files) costs
+  a few thousand units; what exceeds the meter is refused with `ErrBudget`,
+  never read as "no match". Duplicate filter patterns are removed when the
+  workflow is parsed (`Limits.MaxFilterBytes`, 32 KiB of distinct patterns).
+  Above 3000 changed files the filter is taken as matched and the workflow
+  runs: GitHub cuts the diff at 3000 files and documents that a workflow whose
+  match is not in them does not run, so skipping on a list we were handed whole
+  would be a silent skip.
 - `Build` expands each matrix (`include`, `exclude`, `fromJSON` for the whole
   matrix, an axis or the entries), orders jobs by `needs` (cycles are named,
   ties keep declaration order) and resolves `name`, `runs-on`, `fail-fast`,

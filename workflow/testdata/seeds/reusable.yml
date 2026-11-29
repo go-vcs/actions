@@ -1,0 +1,11 @@
+on:
+  workflow_dispatch:
+    inputs:
+      n: {type: choice, options: [a, b], default: a}
+  schedule:
+    - cron: '0 0 * * *'
+jobs:
+  call:
+    uses: ./.github/workflows/x.yml
+    with: {a: "${{ inputs.n }}"}
+    secrets: inherit

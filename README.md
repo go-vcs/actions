@@ -56,3 +56,34 @@ text. Errors name positions and source tokens,
 never evaluated values: a secret flowing through an expression cannot reach an
 error message (tested). Fuzz targets: `FuzzParse`, `FuzzEvaluate`,
 `FuzzTemplate`, `FuzzDecodeJSON`, `FuzzTyped`, `FuzzEvalCondition` (a committed corpus under `expr/testdata/fuzz`, and a short `-fuzz` run of each in CI), seeded from `expr/testdata/seeds.txt`.
+
+## `workflow`: the workflow file parser
+
+`github.com/go-vcs/actions/workflow` turns a workflow YAML file into typed Go
+values (`Workflow`, `Job`, `Step`, `Matrix`, `Event` with its branch, tag and
+path filters, `workflow_dispatch` inputs, `schedule`, containers, services,
+reusable-workflow calls). Fields that may hold `${{ }}` stay raw strings, but
+their syntax is checked at parse time (and every `if:` as a condition), so a
+malformed expression is refused with a line number before any run starts.
+
+```go
+w, err := workflow.Parse(data, workflow.Limits{})
+for _, id := range w.JobOrder { j := w.Jobs[id]; _ = j.Needs }
+```
+
+Strict by design: unknown keys, duplicate keys, a second YAML document, a step
+with both or neither of `uses` and `run`, an unknown or self `needs`, and
+`branches` together with `branches-ignore` (same for tags and paths) are errors.
+Anchors, aliases and `<<` merge keys are supported.
+
+Bounds (overridable, none removable; each has a test that proves the refusal
+and one that accepts the value just under it): 256 KiB of input (the YAML
+decoder allocates up to about 250 times what it reads), YAML depth 64,
+100000 nodes counted after alias expansion (a billion-laughs document of under
+4 KiB is refused), 2 MiB of scalar bytes counted after alias expansion (an
+aliased scalar is charged at every alias), 256 KiB per scalar, finite numbers
+only (`.nan` and `.inf` are refused), 256 jobs, 1000 steps per job, 32 matrix
+axes, 1000 values per axis. Errors carry a line and never a scalar value.
+`Credentials.Password` of a container is redacted by `String`, `GoString`,
+JSON and text marshalling, so a dump of a parsed workflow cannot print it
+(tested). Fuzz target `FuzzParse`, seeded from `workflow/testdata/seeds`.

@@ -1,0 +1,158 @@
+mutsweep: 154 refusals, 5m0s each at most, through "go test -count=1 ./..." (the suite itself takes 1.762s)
+mutsweep: a red suite is read from the plain output, to tell an assertion from a panic
+[1/154] caught       parse.go:69  e.Line > 0  2s
+[2/154] caught       parse.go:125  len(data) > lim.MaxBytes  by false && (C), deleting it does not compile; 2s
+[3/154] caught       parse.go:130  err != nil  2s
+[4/154] caught       parse.go:137  !errors.Is(err, io.EOF)  2s
+[5/154] caught       parse.go:131  errors.Is(err, io.EOF)  2s
+[6/154] caught       parse.go:175  n == nil  2s
+[7/154] caught       parse.go:179  p.visited > p.lim.MaxNodes  2s
+[8/154] caught       parse.go:182  depth > p.lim.MaxDepth  2s
+[9/154] caught       parse.go:169  hops > 1  2s
+[10/154] caught       parse.go:186  len(n.Value) > p.lim.MaxScalar  2s
+[11/154] caught       parse.go:192  p.bytes > p.lim.MaxExpandedBytes  2s
+[12/154] caught       parse.go:209  err != nil  by false && (C), deleting it does not compile; 2s
+[13/154] caught       parse.go:212  n.Kind != yaml.MappingNode  2s
+[14/154] caught       parse.go:275  err != nil  2s
+[15/154] caught       parse.go:221  err != nil  by false && (C), deleting it does not compile; 2s
+[16/154] caught       parse.go:224  k.Kind != yaml.ScalarNode  2s
+[17/154] caught       parse.go:253  seen[k.Value]  2s
+[18/154] caught       parse.go:228  merged  2s
+[19/154] caught       parse.go:232  err != nil  by false && (C), deleting it does not compile; 2s
+[20/154] caught       parse.go:241  err != nil  by false && (C), deleting it does not compile; 2s
+[21/154] caught       parse.go:244  s.Kind != yaml.MappingNode  2s
+[22/154] caught       parse.go:247  err != nil  2s
+[23/154] caught       parse.go:280  err != nil  2s
+[24/154] caught       parse.go:289  err != nil  by false && (C), deleting it does not compile; 2s
+[25/154] caught       parse.go:292  n.Kind != yaml.SequenceNode  2s
+[26/154] caught       parse.go:302  err != nil  by false && (C), deleting it does not compile; 2s
+[27/154] caught       parse.go:305  n.Kind != yaml.ScalarNode  2s
+[28/154] caught       parse.go:308  n.ShortTag() == "!!null"  2s
+[29/154] caught       parse.go:320  p.tmplOK[at]  3s
+[30/154] caught       parse.go:323  err != nil  2s
+[31/154] caught       parse.go:335  err != nil  by false && (C), deleting it does not compile; 2s
+[32/154] caught       parse.go:342  err != nil  by false && (C), deleting it does not compile; 2s
+[33/154] caught       parse.go:354  err != nil  2s
+[34/154] caught       parse.go:357  n.Kind == yaml.ScalarNode  2s
+[35/154] caught       parse.go:362  err != nil  2s
+[36/154] caught       parse.go:368  err != nil  by false && (C), deleting it does not compile; 2s
+[37/154] caught       parse.go:382  !ok[kv.key]  by false && (C), deleting it does not compile; 2s
+[38/154] caught       parse.go:393  err != nil  2s
+[39/154] caught       parse.go:396  err != nil  2s
+[40/154] caught       parse.go:424  w.On == nil  2s
+[41/154] caught       parse.go:427  jobsNode == nil  2s
+[42/154] caught       parse.go:431  err != nil  2s
+[43/154] caught       parse.go:434  len(jps) == 0  2s
+[44/154] caught       parse.go:437  len(jps) > p.lim.MaxJobs  2s
+[45/154] caught       parse.go:420  err != nil  2s
+[46/154] caught       parse.go:442  !jobIDRe.MatchString(kv.key)  2s
+[47/154] caught       parse.go:446  err != nil  by false && (C), deleting it does not compile; 2s
+[48/154] caught       parse.go:454  !ok  2s
+[49/154] caught       parse.go:464  err != nil  2s
+[50/154] caught       parse.go:490  err != nil  2s
+[51/154] caught       parse.go:475  err != nil  by false && (C), deleting it does not compile; 2s
+[52/154] caught       parse.go:479  nm == ""  2s
+[53/154] caught       parse.go:482  dup  2s
+[54/154] caught       parse.go:495  err != nil  by false && (C), deleting it does not compile; 2s
+[55/154] caught       parse.go:508  err != nil  2s
+[56/154] caught       parse.go:511  v.Kind == yaml.ScalarNode && v.ShortTag() == "!!null"  2s
+[57/154] caught       parse.go:546  err != nil  2s
+[58/154] caught       parse.go:592  len(e.Branches) > 0 && len(e.BranchesIgnore) > 0  2s
+[59/154] caught       parse.go:595  len(e.Tags) > 0 && len(e.TagsIgnore) > 0  2s
+[60/154] caught       parse.go:598  len(e.Paths) > 0 && len(e.PathsIgnore) > 0  2s
+[61/154] caught       parse.go:516  err != nil  by false && (C), deleting it does not compile; 2s
+[62/154] caught       parse.go:519  len(items) == 0  2s
+[63/154] caught       parse.go:524  err != nil  2s
+[64/154] caught       parse.go:527  err != nil || len(ips) != 1  2s
+[65/154] caught       parse.go:534  err != nil  2s
+[66/154] caught       parse.go:538  len(fields) != 5 || !cronRe.MatchString(strings.Join(fields…  2s
+[67/154] caught       parse.go:584  err != nil  by false && (C), deleting it does not compile; 2s
+[68/154] caught       parse.go:587  len(list) > p.lim.MaxAxisValues  2s
+[69/154] caught       parse.go:569  kv.key != "workflow_dispatch" && kv.key != "workflow_call"  2s
+[70/154] caught       parse.go:576  err != nil  2s
+[71/154] caught       parse.go:573  err != nil  2s
+[72/154] caught       parse.go:606  err != nil  by false && (C), deleting it does not compile; 2s
+[73/154] caught       parse.go:609  len(ps) > p.lim.MaxAxisValues  2s
+[74/154] caught       parse.go:616  err != nil  by false && (C), deleting it does not compile; 2s
+[75/154] caught       parse.go:621  err != nil  2s
+[76/154] caught       parse.go:624  err != nil  2s
+[77/154] caught       parse.go:643  err != nil  2s
+[78/154] caught       parse.go:658  err != nil  2s
+[79/154] caught       parse.go:661  v.Kind == yaml.ScalarNode  2s
+[80/154] caught       parse.go:669  err != nil  2s
+[81/154] caught       parse.go:663  s != "read-all" && s != "write-all"  2s
+[82/154] caught       parse.go:673  !permValues[val]  by false && (C), deleting it does not compile; 2s
+[83/154] caught       parse.go:682  err != nil  2s
+[84/154] caught       parse.go:685  v.Kind == yaml.ScalarNode  2s
+[85/154] caught       parse.go:690  err != nil  2s
+[86/154] caught       parse.go:693  err != nil  2s
+[87/154] caught       parse.go:708  c.Group == ""  2s
+[88/154] caught       parse.go:699  err != nil  by false && (C), deleting it does not compile; 2s
+[89/154] caught       parse.go:717  err != nil  by false && (C), deleting it does not compile; 2s
+[90/154] caught       parse.go:720  err != nil  2s
+[91/154] caught       parse.go:725  err != nil  by false && (C), deleting it does not compile; 2s
+[92/154] caught       parse.go:728  err != nil  2s
+[93/154] caught       parse.go:733  err != nil  by false && (C), deleting it does not compile; 2s
+[94/154] caught       parse.go:748  err != nil  2s
+[95/154] caught       parse.go:751  err != nil  2s
+[96/154] caught       parse.go:805  err != nil  2s
+[97/154] caught       parse.go:810  need == id  2s
+[98/154] caught       parse.go:813  !jobIDRe.MatchString(need)  by false && (C), deleting it does not compile; 2s
+[99/154] caught       parse.go:819  stepsNode != nil || len(j.RunsOn) > 0  2s
+[100/154] caught       parse.go:829  err != nil  by false && (C), deleting it does not compile; 2s
+[101/154] caught       parse.go:832  len(items) == 0  2s
+[102/154] caught       parse.go:835  len(items) > p.lim.MaxSteps  2s
+[103/154] caught       parse.go:841  err != nil  by false && (C), deleting it does not compile; 2s
+[104/154] caught       parse.go:845  ids[s.ID]  2s
+[105/154] caught       parse.go:858  err != nil  2s
+[106/154] caught       parse.go:861  v.Kind == yaml.ScalarNode  2s
+[107/154] caught       parse.go:865  err != nil  2s
+[108/154] caught       parse.go:869  kv.key == "name"  by false && (C), deleting it does not compile; 2s
+[109/154] caught       parse.go:878  err != nil  2s
+[110/154] caught       parse.go:881  v.Kind == yaml.ScalarNode  2s
+[111/154] caught       parse.go:882  v.Value != "inherit"  2s
+[112/154] caught       parse.go:894  err != nil  2s
+[113/154] caught       parse.go:899  err != nil  2s
+[114/154] caught       parse.go:902  err != nil  2s
+[115/154] caught       parse.go:912  err != nil  2s
+[116/154] caught       parse.go:924  err != nil  2s
+[117/154] caught       parse.go:928  v.Kind == yaml.ScalarNode  2s
+[118/154] caught       parse.go:933  err != nil  2s
+[119/154] caught       parse.go:936  err != nil  2s
+[120/154] caught       parse.go:962  c.Image == ""  2s
+[121/154] caught       parse.go:958  err != nil  2s
+[122/154] caught       parse.go:970  err != nil  by false && (C), deleting it does not compile; 2s
+[123/154] caught       parse.go:973  len(ps) > p.lim.MaxAxisValues  2s
+[124/154] caught       parse.go:979  err != nil  by false && (C), deleting it does not compile; 2s
+[125/154] caught       parse.go:990  err != nil  2s
+[126/154] caught       parse.go:993  err != nil  2s
+[127/154] caught       parse.go:1032  (s.Uses == "") == (s.Run == "")  2s
+[128/154] caught       parse.go:1028  err != nil  2s
+[129/154] caught       parse.go:1040  err != nil  2s
+[130/154] caught       parse.go:1043  err != nil  2s
+[131/154] caught       parse.go:1056  err != nil  2s
+[132/154] caught       parse.go:1065  err != nil  2s
+[133/154] caught       parse.go:1081  err != nil  2s
+[134/154] caught       parse.go:1071  err != nil  by false && (C), deleting it does not compile; 2s
+[135/154] caught       parse.go:1074  !strings.Contains(s, "${{")  2s
+[136/154] caught       parse.go:1087  err != nil  by false && (C), deleting it does not compile; 2s
+[137/154] caught       parse.go:1108  err != nil  by false && (C), deleting it does not compile; 2s
+[138/154] caught       parse.go:1111  len(items) > p.lim.MaxAxisValues  2s
+[139/154] caught       parse.go:1094  err != nil  by false && (C), deleting it does not compile; 2s
+[140/154] caught       parse.go:1097  !strings.Contains(s, "${{")  2s
+[141/154] caught       parse.go:1116  err != nil  by false && (C), deleting it does not compile; 2s
+[142/154] caught       parse.go:1127  axes > p.lim.MaxMatrixAxes  2s
+[143/154] caught       parse.go:1143  err != nil  by false && (C), deleting it does not compile; 2s
+[144/154] caught       parse.go:1146  len(items) > p.lim.MaxAxisValues  2s
+[145/154] caught       parse.go:1133  err != nil  by false && (C), deleting it does not compile; 2s
+[146/154] caught       parse.go:1136  !strings.Contains(s, "${{")  2s
+[147/154] caught       parse.go:1152  err != nil  by false && (C), deleting it does not compile; 2s
+[148/154] caught       parse.go:1165  err != nil  by false && (C), deleting it does not compile; 2s
+[149/154] caught       parse.go:1171  err != nil  by false && (C), deleting it does not compile; 2s
+[150/154] caught       parse.go:1182  err != nil  by false && (C), deleting it does not compile; 2s
+[151/154] caught       parse.go:1210  math.IsNaN(f) || math.IsInf(f, 0)  by false && (C), deleting it does not compile; 2s
+[152/154] caught       parse.go:1200  errors.As(err, &ne) && errors.Is(ne.Err, strconv.ErrRange)  by false && (C), deleting it does not compile; 2s
+[153/154] caught       parse.go:1203  err2 == nil  2s
+[154/154] caught       parse.go:1220  err != nil  by false && (C), deleting it does not compile; 2s
+
+154 mutations: 154 caught, 0 caught by PANIC, 0 not mutants, 0 survived, 0 hung

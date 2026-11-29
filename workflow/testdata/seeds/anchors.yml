@@ -1,0 +1,11 @@
+on: [push, pull_request]
+jobs:
+  a: &job
+    runs-on: x
+    steps: [{run: y}]
+  b:
+    <<: *job
+    needs: a
+    strategy:
+      matrix:
+        v: &v [1, 2, *v]

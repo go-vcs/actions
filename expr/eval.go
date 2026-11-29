@@ -29,8 +29,11 @@ import (
 // refused as saturated until some return; a tenant never has more than
 // maxTenantInflight (64) calls in flight, so never more than 64 abandoned
 // (calls admitted before any of them timed out can all be abandoned). Another
-// tenant is not affected by either. A hard backstop of maxInflight (256) calls
-// in flight process-wide, over all tenants, bounds goroutines and memory.
+// tenant is not affected by either cap, but a hard backstop of maxInflight (256)
+// calls in flight process-wide, over all tenants, bounds goroutines and memory,
+// and is shared: 4 tenants with 64 calls each exhaust it for every other one.
+// A Tenant that does not equal itself (NaN) or is uncomparable is the shared
+// tenant.
 // A slot is reserved before the call starts and released when it returns.
 type HashFiler interface {
 	HashFiles(ctx context.Context, patterns []string) (string, error)
@@ -68,6 +71,9 @@ func tenantKey(t any) (k any) {
 	}()
 	if t != nil && reflect.TypeOf(t).Comparable() {
 		_ = map[any]struct{}{t: {}} // panics if a field of an interface is not hashable
+		if t != t {                 //nolint:gocritic // NaN: never equals itself, so its entry is never found or deleted
+			return nil
+		}
 		return t
 	}
 	return nil
@@ -296,8 +302,15 @@ func typedBytes(rv reflect.Value) int {
 	if rv.Kind() == reflect.Map {
 		per += uint64(rv.Type().Key().Size())
 	}
+	if per < ifaceSlot {
+		per = ifaceSlot // norm allocates one interface slot per element, whatever its type
+	}
 	return mulSat(uint64(rv.Len()), per)
 }
+
+// ifaceSlot is the size of an interface value, which norm allocates for every
+// element it converts (a struct{} element is zero host bytes, 16 here).
+const ifaceSlot = 16
 
 // mulSat is n*per clamped to the top of an int, never wrapped.
 func mulSat(n, per uint64) int {

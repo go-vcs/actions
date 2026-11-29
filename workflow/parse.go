@@ -33,10 +33,9 @@ type Limits struct {
 	// whole workflow (default 32 KiB), counted once per list after the aliases
 	// are expanded and the duplicates removed: 1000 aliases of one pattern are
 	// one pattern. GitHub documents no limit on pattern text beyond the size of
-	// the workflow file; the filters of real workflows are a few hundred bytes
-	// (the seeds of testdata are all under 1 KiB), so 32 KiB is two orders of
-	// magnitude above use, and bounds the work of a filter at
-	// MaxFilterBytes x changed files.
+	// the workflow file (itself capped by MaxBytes); 32 KiB of distinct pattern
+	// text is far above what a hand-written filter holds, and bounds the work of
+	// a filter at MaxFilterBytes x changed files.
 	MaxFilterBytes int
 	Expr           expr.Limits
 }

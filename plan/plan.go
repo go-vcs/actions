@@ -67,7 +67,11 @@ type Options struct {
 	// never read, whatever is passed.
 	Contexts map[string]any
 	// Mask lists values that must not appear in a plan: every string the
-	// planner evaluates has them replaced by ***, as the Actions log does.
+	// planner evaluates has them replaced by ***, as the Actions log does. The
+	// spellings an error text or an encoder gives a value (Go and JSON quoting,
+	// with or without HTML escaping, invalid bytes as U+FFFD) are hidden too.
+	// One limit by design: timeout-minutes is an integer, so a masked value that
+	// reads as an integer is the timeout, and is not replaced there.
 	Mask   []string
 	Limits Limits
 	// Context cancels every call into the plan (default Background); each call

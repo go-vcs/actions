@@ -107,7 +107,16 @@ func TestRound11OrdinaryPushesAreAcceptedAndCheap(t *testing.T) {
 		}
 		// no match anywhere but the first file: the whole list is read
 		rest := files[1:]
-		ok, err = New(w, Options{}).Matches(Event{Name: "push", Ref: "refs/heads/main", Files: rest})
+		p2 := New(w, Options{})
+		m2 := NewEventMeter(Event{Name: "push", Files: rest}, p2)
+		start = time.Now()
+		ok, err = p2.MatchesIn(m2, Event{Name: "push", Ref: "refs/heads/main", Files: rest})
+		d2 := time.Since(start)
+		m2.Close()
+		t.Logf("   no file matches (whole list read): %d units, %v", m2.Spent(), d2)
+		if d2 > d {
+			d = d2
+		}
 		if ok || err != nil {
 			t.Errorf("patterns=%d files=%d: %v %v, want a plain no-match", c.pats, c.files, ok, err)
 		}
@@ -361,6 +370,102 @@ func TestRound11MaskEscapeClasses(t *testing.T) {
 					t.Errorf("LEAK secret[%s] sink[%s] form[%s]: %q", sname, kname, fname, head)
 				}
 			}
+		}
+	}
+}
+
+// ---------- the detector that does not depend on the clock
+
+// refCoxSteps counts the iterations of the star loop, written again here so
+// that a charge that is a fraction of the work is NOT equal to it.
+func refCoxSteps(atoms []atom, s string) int64 {
+	var steps int64
+	px, nx, restart, rn := 0, 0, -1, 0
+	var rk byte
+	for px < len(atoms) || nx < len(s) {
+		steps++
+		if px < len(atoms) {
+			a := atoms[px]
+			if a.kind == '*' || a.kind == 'S' {
+				restart, rn, rk = px+1, nx, a.kind
+				px++
+				continue
+			}
+			if nx < len(s) && a.matches(s[nx]) {
+				px++
+				nx++
+				continue
+			}
+		}
+		if restart >= 0 && rn < len(s) && (rk == 'S' || s[rn] != '/') {
+			rn++
+			px, nx = restart, rn
+			continue
+		}
+		return steps
+	}
+	return steps
+}
+
+// What is charged IS the work, to the unit: the bytes of prefix and suffix
+// compared, plus the iterations of the star loop, or weight x cells of the
+// table. A charge that is a fraction of it (the mutant of an undercharge) is
+// not equal; the load of the machine does not enter.
+func TestRound11ChargeIsExactlyTheWork(t *testing.T) {
+	for _, c := range []struct {
+		pat, name string
+		pre, suf  int
+		table     bool
+	}{
+		{"*" + strings.Repeat("a", 50) + "b*", strings.Repeat("a", 400), 0, 0, false},
+		{"src/**/x.go", "src/" + strings.Repeat("d/", 200) + "x.go", 4, 4, false},
+		{"a**b**c", "a" + strings.Repeat("xb", 100) + "c", 1, 1, false},
+		{"*a*a*a*b", strings.Repeat("a", 300) + "b", 0, 1, false},
+		{"[ab]+c[ab]+", strings.Repeat("ab", 50) + "c" + strings.Repeat("ba", 50), 0, 0, true},
+		{"x?y+z*", "xyyyz" + strings.Repeat("q", 100), 0, 0, true},
+	} {
+		atoms, err := compileGlob(c.pat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp := newCpat(atoms)
+		ok, units, over := cp.match(c.name, 1<<40)
+		if over {
+			t.Fatalf("%q over", c.pat)
+		}
+		mid := c.name[c.pre : len(c.name)-c.suf]
+		var want int64
+		if c.table {
+			var w int64
+			for _, a := range cp.mid {
+				w += int64(a.weight())
+			}
+			want = 1 + int64(c.pre+c.suf) + w*int64(len(mid)+1)
+			if cp.cox {
+				t.Errorf("%q went to the star loop", c.pat)
+			}
+		} else {
+			want = 1 + int64(c.pre+c.suf) + refCoxSteps(cp.mid, mid)
+			if !cp.cox {
+				t.Errorf("%q did not go to the star loop", c.pat)
+			}
+		}
+		if units != want {
+			t.Errorf("%q: %d units charged, the work is %d (match %v)", c.pat, units, want, ok)
+		}
+		// and the budget passes the units on whole: the pattern's compile, once,
+		// then exactly the units of each match
+		b := tb()
+		m, stop := newMeter(b.ctx, 1<<20)
+		bb := b.withMeter(m)
+		for i := 0; i < 3; i++ {
+			if _, err := bb.glob(c.pat, c.name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stop()
+		if got, exp := m.used.Load(), int64(len(c.pat))+1+3*want; got != exp {
+			t.Errorf("%q: the meter holds %d, want %d", c.pat, got, exp)
 		}
 	}
 }

@@ -138,8 +138,13 @@ func hostileScenarios() map[string]scenario {
 	}
 	// every scenario is ACCEPTED and its work really done, never refused: a
 	// refused one would be skipped by the ratio and prove nothing
-	m["class atoms"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:100]), Options{}} // as many as the filter ceiling serves
-	m["class atoms 40"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat(class, 9) + "z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:40]), Options{}}
+	// two repeated 100-range classes: the table, at weight about 205 a byte, which
+	// is under the 256 an event is given a byte, so it is accepted
+	tablePat := class + "+" + class + "+" + "[z]+"
+	m["class atoms"] = scenario{"on:\n  push:\n    paths: ['" + tablePat + "']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:100]), Options{}}
+	m["class atoms 40"] = scenario{"on:\n  push:\n    paths: ['" + tablePat + "']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:40]), Options{}}
+	// the star loop at its worst, as slow as an accepted pattern gets
+	m["star loop"] = scenario{"on:\n  push:\n    paths: ['*" + strings.Repeat("a", 200) + "b*']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files[:100]), Options{}}
 	m["double star"] = scenario{"on:\n  push:\n    paths: ['" + strings.Repeat("**/a", 12) + "']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n", push(files), Options{}}
 	big := strings.Repeat("v", 1200)
 	var sb strings.Builder

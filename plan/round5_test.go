@@ -81,10 +81,10 @@ func TestRound5MatcherCompilesOnce(t *testing.T) {
 		t.Errorf("%d patterns compiled", len(m.cache))
 	}
 	m.left = 2
-	if _, err := m.glob("zz*", "abc"); !errors.Is(err, errFilterBudget) {
+	if err := catch(func() { _, _ = m.glob("zz*", "abc") }); !errors.Is(err, errFilterBudget) {
 		t.Errorf("%v", err)
 	}
-	if err := m.charge(-1); !errors.Is(err, errFilterBudget) {
+	if err := catch(func() { m.charge(-1) }); !errors.Is(err, errFilterBudget) {
 		t.Errorf("negative charge: %v", err)
 	}
 }
@@ -136,5 +136,92 @@ func TestRound5NeedsInAStringIsNotDeferred(t *testing.T) {
 	w := parse(t, "on: push\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n  b:\n    needs: a\n    runs-on: x\n    strategy:\n      matrix:\n        k: ${{ fromJSON('[needs') }}\n    steps: [{run: a}]\n")
 	if p, err := Build(w, Options{}); err == nil {
 		t.Fatalf("deferred or accepted: %s", p)
+	}
+}
+
+// exactWork is the smallest MaxWork a plan builds with.
+func exactWork(t *testing.T, src string, mask ...string) int {
+	t.Helper()
+	w := parse(t, src)
+	for n := 1; n < 100000; n++ {
+		if _, err := Build(w, Options{Mask: mask, Limits: Limits{MaxWork: n}}); err == nil {
+			return n
+		} else if !errors.Is(err, ErrBudget) {
+			t.Fatalf("MaxWork %d: %v", n, err)
+		}
+	}
+	t.Fatal("no budget is enough")
+	return 0
+}
+
+// Every charge is load-bearing: with one unit less than it takes, the plan is
+// refused, wherever that last unit is spent. The numbers are the work of the
+// workflow as measured; a change that makes a charge disappear lowers one.
+func TestRound5ExactBudget(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		mask []string
+		want int
+	}{
+		{"matrix", `
+on: push
+jobs:
+  a: {runs-on: x, steps: [{run: a}]}
+  b:
+    needs: a
+    name: n-${{ matrix.v }}
+    runs-on: [x, "${{ matrix.o }}"]
+    timeout-minutes: ${{ 5 }}
+    continue-on-error: ${{ matrix.v == 1 }}
+    strategy:
+      fail-fast: ${{ false }}
+      max-parallel: ${{ 2 }}
+      matrix:
+        v: [1, 2]
+        o: [p, q]
+        include: [{v: 1, z: 9}, {w: 3}]
+        exclude: [{v: 2, o: q}]
+    steps: [{run: a}]
+`, []string{"sekret"}, 402},
+		{"expr-matrix", `
+on: push
+jobs:
+  b:
+    runs-on: x
+    strategy:
+      matrix: ${{ fromJSON('{"v":[1,2],"include":[{"v":1,"k":2}],"exclude":[{"v":2}]}') }}
+    steps: [{run: a}]
+`, nil, 202},
+		{"axis-expr", `
+on: push
+jobs:
+  b:
+    runs-on: x
+    strategy:
+      matrix:
+        v: ${{ fromJSON('[1,2]') }}
+        include: ${{ fromJSON('[{"v":1,"k":2}]') }}
+        exclude: ${{ fromJSON('[{"v":2}]') }}
+    steps: [{run: a}]
+`, nil, 189},
+		{"deferred", `
+on: push
+jobs:
+  a: {runs-on: x, steps: [{run: a}]}
+  b:
+    needs: a
+    runs-on: x
+    strategy:
+      matrix:
+        k: ${{ fromJSON(needs.a.outputs.l) }}
+    steps: [{run: a}]
+`, []string{"b"}, 87},
+	}
+	for _, c := range cases {
+		got := exactWork(t, c.src, c.mask...)
+		if got != c.want {
+			t.Errorf("%s: the smallest budget is %d, want %d", c.name, got, c.want)
+		}
 	}
 }

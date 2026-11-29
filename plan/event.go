@@ -34,7 +34,8 @@ var defaultTypes = map[string][]string{
 }
 
 // Matches reports whether the event triggers the workflow.
-func Matches(w *workflow.Workflow, ev Event) (bool, error) {
+func Matches(w *workflow.Workflow, ev Event) (ok bool, err error) {
+	defer guard(&err)
 	cfg, ok := w.On[ev.Name]
 	if !ok {
 		return false, nil

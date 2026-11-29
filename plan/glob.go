@@ -99,7 +99,10 @@ func compileGlob(p string) ([]atom, error) {
 // * any run of characters except '/', ** any run, ? zero or one of the
 // preceding character, + one or more of it, [a-z] a class, \ an escape. The
 // match is linear in len(pattern)*len(s).
-func Glob(pattern, s string) (bool, error) { return newMatcher().glob(pattern, s) }
+func Glob(pattern, s string) (ok bool, err error) {
+	defer guard(&err)
+	return newMatcher().glob(pattern, s)
+}
 
 // MaxFilterWork bounds the cells all the path and ref filters of one event
 // may compute together (each match costs len(pattern atoms) * (len(subject)+1)).
@@ -116,13 +119,12 @@ type matcher struct {
 
 func newMatcher() *matcher { return &matcher{left: MaxFilterWork, cache: map[string][]atom{}} }
 
-func (m *matcher) charge(n int) error {
+// charge refuses by stopping the match: the entry points recover it.
+func (m *matcher) charge(n int) {
 	if n < 0 || n > m.left {
-		m.left = 0
-		return errFilterBudget
+		panic(stop{errFilterBudget})
 	}
 	m.left -= n
-	return nil
 }
 
 func (m *matcher) glob(pattern, s string) (bool, error) {
@@ -131,18 +133,14 @@ func (m *matcher) glob(pattern, s string) (bool, error) {
 	}
 	atoms, ok := m.cache[pattern]
 	if !ok {
-		if err := m.charge(len(pattern) + 1); err != nil {
-			return false, err
-		}
+		m.charge(len(pattern) + 1)
 		var err error
 		if atoms, err = compileGlob(pattern); err != nil {
 			return false, err
 		}
 		m.cache[pattern] = atoms
 	}
-	if err := m.charge(len(atoms)*(len(s)+1) + 1); err != nil {
-		return false, err
-	}
+	m.charge(len(atoms)*(len(s)+1) + 1)
 	return globMatch(atoms, s), nil
 }
 
@@ -189,7 +187,10 @@ func globMatch(atoms []atom, s string) bool {
 // removes a previous match, a plain one adds it; the last pattern that
 // matches decides. A list of only negations is an error (nothing could ever
 // match), as on GitHub.
-func Filter(patterns []string, s string) (bool, error) { return newMatcher().filter(patterns, s) }
+func Filter(patterns []string, s string) (ok bool, err error) {
+	defer guard(&err)
+	return newMatcher().filter(patterns, s)
+}
 
 func (m *matcher) filter(patterns []string, s string) (bool, error) {
 	positive := false

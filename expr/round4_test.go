@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,6 +26,55 @@ func TestRound4PointerToTypedSliceIsChargedFirst(t *testing.T) {
 	within(t, "pointer to pointer", "github.m", env, 3*time.Second, 8)
 }
 
+// A []any that has to be rewritten is charged before it is copied: 4M ints
+// (64 MiB) under a budget of 1000 allocate nothing past the refusal.
+func TestRound4SliceOfAnyIsChargedBeforeTheCopy(t *testing.T) {
+	big := make([]any, 4<<20)
+	for i := range big {
+		big[i] = i // an int is normalised to float64: the slice is rewritten
+	}
+	env := &Env{
+		Limits:   Limits{MaxWork: 1000, MaxTime: time.Hour},
+		Contexts: map[string]any{"github": map[string]any{"l": big}},
+	}
+	within(t, "[]any", "github.l", env, 3*time.Second, 8)
+}
+
+// A typed map is charged by the bytes of its keys, not only by their count.
+func TestRound4TypedMapIsChargedByKeyBytes(t *testing.T) {
+	m := map[string]int32{}
+	for i := 0; i < 4; i++ {
+		m[strings.Repeat("k", 4<<20)+strconv.Itoa(i)] = 1
+	}
+	env := &Env{
+		Limits:   Limits{MaxWork: 1 << 20, MaxTime: time.Hour},
+		Contexts: map[string]any{"github": map[string]any{"m": m}},
+	}
+	within(t, "typed map", "github.m", env, 3*time.Second, 8)
+}
+
+// Flattening (`.*`) over a map is charged by the bytes it will allocate, before
+// the keys are sorted and the values gathered.
+func TestRound4FlattenIsChargedByBytes(t *testing.T) {
+	a := make([]any, 200)
+	for i := range a {
+		inner := make([]any, 500)
+		for j := range inner {
+			inner[j] = 1.0
+		}
+		a[i] = inner
+	}
+	// 100k elements are gathered: 16 B each and the growth of the result
+	// doubles them, so the flatten charges 4 units an element (400k in all),
+	// above this budget; the walk itself is far below it, so only that charge
+	// can refuse
+	env := &Env{
+		Limits:   Limits{MaxWork: 300000, MaxTime: time.Hour},
+		Contexts: map[string]any{"github": map[string]any{"a": a}},
+	}
+	within(t, "flatten", "github.a.*.*", env, 3*time.Second, 8)
+}
+
 // toJSON charges the keys of a map before it sorts them.
 func TestRound4ToJSONChargesBeforeSorting(t *testing.T) {
 	m := make(map[string]any, 200000)
@@ -32,10 +82,11 @@ func TestRound4ToJSONChargesBeforeSorting(t *testing.T) {
 		m["k"+strconv.Itoa(i)] = 1.0
 	}
 	env := &Env{
-		Limits:   Limits{MaxWork: 1000, MaxTime: time.Hour},
+		// enough for the walk and the copy, far too little for the sort (~25M)
+		Limits:   Limits{MaxWork: 4_000_000, MaxTime: time.Hour},
 		Contexts: map[string]any{"github": map[string]any{"m": m}},
 	}
-	within(t, "toJSON", "toJSON(github.m)", env, 3*time.Second, 2)
+	within(t, "toJSON", "toJSON(github.m)", env, 3*time.Second, 40)
 }
 
 // A charge never wraps, whatever its size or the sum so far.
@@ -69,6 +120,19 @@ func TestRound4SortedCostDoesNotWrap(t *testing.T) {
 	ks, err := ev.sorted(map[string]any{"b": 1.0, "a": 2.0})
 	if err != nil || strings.Join(ks, "") != "ab" {
 		t.Errorf("%v %v", ks, err)
+	}
+	// 3 GiB of key bytes over 1024 keys: 3 GiB * 12 wraps a 32-bit product (and
+	// would read as a small cost); it must saturate to the top of an int, on
+	// every platform, so the 386 lane sees it too
+	if c := sortCost(3<<30, 1024); c < math.MaxInt32 || c < 0 {
+		t.Errorf("cost %d wrapped", c)
+	}
+	// the same on 64 bits: a product past an int saturates, never goes negative
+	if c := sortCost(1<<60, 1024); c != math.MaxInt {
+		t.Errorf("cost %d, want the top of an int", c)
+	}
+	if c := sortCost(100, 3); c != 300 {
+		t.Errorf("cost %d, want 300", c)
 	}
 }
 
@@ -152,6 +216,9 @@ func settle(t *testing.T) {
 	for i := 0; i < 500 && inflight.Load() != 0; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
+	if n := abandoned.Load(); n != 0 {
+		t.Fatalf("%d abandoned count never fell", n)
+	}
 	if n := inflight.Load(); n != 0 {
 		t.Fatalf("%d abandoned calls never returned", n)
 	}
@@ -193,7 +260,7 @@ func TestRound4AbandonedCallsAreBounded(t *testing.T) {
 			t.Fatalf("evaluation %d: %v", i, err)
 		}
 	}
-	if n := inflight.Load(); n != maxAbandoned {
+	if n := abandoned.Load(); n != maxAbandoned {
 		t.Fatalf("%d abandoned, want %d", n, maxAbandoned)
 	}
 	if _, err := Evaluate("hashFiles('a')", env()); err == nil || !strings.Contains(err.Error(), "saturated") {
@@ -207,42 +274,87 @@ func TestRound4AbandonedCallsAreBounded(t *testing.T) {
 	}
 }
 
-// The slot is reserved atomically: 200 concurrent evaluations with a stalling
-// filer leave at most maxAbandoned calls running (and as many goroutines).
-func TestRound4AbandonedCallsAreBoundedConcurrently(t *testing.T) {
+// peakFiles records how many calls run inside the filer at once.
+type peakFiles struct {
+	release   chan struct{}
+	cur, peak *atomic.Int32
+}
+
+func (p peakFiles) HashFiles(context.Context, []string) (string, error) {
+	n := p.cur.Add(1)
+	for {
+		m := p.peak.Load()
+		if n <= m || p.peak.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(200 * time.Microsecond) // short: admission keeps hitting the cap
+	p.cur.Add(-1)
+	return "h", nil
+}
+
+// The slot is reserved atomically: 2000 goroutines, five stalling calls each,
+// never put more than maxInflight calls inside the filer, measured INSIDE the
+// filer (a Load-then-Add reservation lets the peak exceed the cap).
+func TestRound4InflightCallsAreBoundedConcurrently(t *testing.T) {
 	settle(t)
+	old := maxInflight
+	maxInflight = 4 // a low cap puts every admission on the boundary
+	defer func() { maxInflight = old }()
 	release := make(chan struct{})
-	before := runtime.NumGoroutine()
+	var cur, peak atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 2000; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			env := &Env{Files: slowFiles{release}, Limits: Limits{MaxTime: 20 * time.Millisecond}}
-			Evaluate("hashFiles('a')", env)
+			for j := 0; j < 50; j++ {
+				env := &Env{Files: peakFiles{release, &cur, &peak}, Limits: Limits{MaxTime: 10 * time.Second}}
+				Evaluate("hashFiles('a')", env)
+			}
 		}()
 	}
 	close(start)
 	wg.Wait()
-	if n := inflight.Load(); n > maxAbandoned {
-		t.Errorf("%d abandoned calls, bound %d", n, maxAbandoned)
+	if n := abandoned.Load(); n > maxInflight {
+		t.Errorf("%d abandoned calls, bound %d", n, maxInflight)
 	}
-	// the 200 workers have called Done but may not have exited yet
-	var g int
-	for i := 0; i < 300; i++ {
-		if g = runtime.NumGoroutine(); g <= before+maxAbandoned+2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	t.Logf("peak %d of cap %d", peak.Load(), maxInflight)
+	if p := peak.Load(); p > maxInflight {
+		t.Errorf("peak %d calls inside the filer, bound %d", p, maxInflight)
 	}
-	if g > before+maxAbandoned+2 {
-		t.Errorf("%d goroutines, %d before", g, before)
+	if p := peak.Load(); p < 2 {
+		t.Errorf("peak %d: the test never ran calls concurrently", p)
 	}
 	close(release)
 	settle(t)
 }
+
+// Slow but cooperative evaluations are not abandoned calls: however many are
+// in flight, an unrelated Env's hashFiles is not refused as saturated.
+func TestRound4SlowCooperativeCallsDoNotSaturate(t *testing.T) {
+	settle(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 2*maxAbandoned; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			Evaluate("hashFiles('a')", &Env{Files: ctxFiles{}, Limits: Limits{MaxTime: 300 * time.Millisecond}})
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := Evaluate("hashFiles('a')", &Env{Files: okFiles{}}); err != nil {
+		t.Errorf("unrelated Env refused: %v", err)
+	}
+	wg.Wait()
+	settle(t)
+}
+
+type okFiles struct{}
+
+func (okFiles) HashFiles(context.Context, []string) (string, error) { return "h", nil }
 
 // hashFiles is the one call the evaluator cannot interrupt: it runs under the
 // deadline.

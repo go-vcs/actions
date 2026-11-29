@@ -203,7 +203,7 @@ func TestWorkflowConformance(t *testing.T) {
 			if merr != nil || oj.Strategy == nil || oj.Strategy.Matrix == nil {
 				continue
 			}
-			jobs, perr := plan.Expand(ow, id, plan.Options{})
+			jobs, perr := plan.New(ow, plan.Options{}).Expand(id, nil)
 			if perr != nil || (len(jobs) == 1 && jobs[0].Deferred) {
 				continue // the matrix reads a context act could not read either
 			}

@@ -124,7 +124,7 @@ func BenchmarkMatrixOurs(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = plan.Expand(w, "t", plan.Options{})
+		_, _ = plan.New(w, plan.Options{}).Expand("t", nil)
 	}
 }
 

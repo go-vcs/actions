@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-vcs/actions/expr"
 	"gopkg.in/yaml.v3"
@@ -17,7 +19,7 @@ import (
 
 // Limits bounds what a workflow may cost. Zero fields take the defaults.
 type Limits struct {
-	MaxBytes         int // size of the YAML text (default 256 KiB: the YAML decoder allocates up to ~250 times it)
+	MaxBytes         int // size of the YAML text (default 256 KiB: the YAML decoder allocates up to ~290 times it, measured 72 MiB)
 	MaxExpandedBytes int // bytes of scalars visited, aliases EXPANDED (default 2 MiB)
 	MaxDepth         int // nesting of the YAML tree, aliases included (default 64)
 	MaxNodes         int // YAML nodes visited, aliases EXPANDED (default 100000): the billion-laughs bound
@@ -74,20 +76,52 @@ type parser struct {
 	lim     Limits
 	visited int
 	bytes   int // scalar bytes visited, aliases EXPANDED
+
+	tmplOK map[*yaml.Node]bool // scalar nodes whose ${{ }} syntax was already checked
+}
+
+// maxErrMsg bounds the message of every Error: an error is built from keys,
+// job ids and library text that the document chose, and must not echo it.
+const maxErrMsg = 160
+
+// newError is the one constructor of Error: it truncates centrally, on a rune
+// boundary, so no call site can echo a document-sized string.
+func newError(line, col int, msg string) *Error {
+	if len(msg) > maxErrMsg {
+		cut := maxErrMsg
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
+	}
+	return &Error{Line: line, Col: col, Msg: msg}
 }
 
 func errAt(n *yaml.Node, f string, a ...any) error {
-	e := &Error{Msg: fmt.Sprintf(f, a...)}
+	var line, col int
 	if n != nil {
-		e.Line, e.Col = n.Line, n.Column
+		line, col = n.Line, n.Column
 	}
-	return e
+	return newError(line, col, fmt.Sprintf(f, a...))
 }
 
 // Parse parses workflow YAML. The first YAML document is the workflow; a
 // second one is refused.
 func Parse(data []byte, lim Limits) (*Workflow, error) {
-	lim = lim.withDefaults()
+	w, _, err := parse(data, lim)
+	return w, err
+}
+
+// parse is Parse that also returns the parser, whose counters are the units
+// the cost-ratio tests divide by.
+func parse(data []byte, lim Limits) (*Workflow, *parser, error) {
+	p := &parser{lim: lim.withDefaults()}
+	w, err := p.parse(data)
+	return w, p, err
+}
+
+func (p *parser) parse(data []byte) (*Workflow, error) {
+	lim := p.lim
 	if len(data) > lim.MaxBytes {
 		return nil, errAt(nil, "document larger than %d bytes", lim.MaxBytes)
 	}
@@ -107,7 +141,6 @@ func Parse(data []byte, lim Limits) (*Workflow, error) {
 	if len(doc.Content) > 0 {
 		root = doc.Content[0]
 	}
-	p := &parser{lim: lim}
 	return p.workflow(root)
 }
 
@@ -122,11 +155,11 @@ func yamlErr(err error) error {
 	if len(msg) > maxYAMLErr { // an unknown anchor echoes its own name
 		msg = msg[:maxYAMLErr] + "..."
 	}
-	e := &Error{Msg: "invalid YAML: " + yamlLine.ReplaceAllString(msg, "")}
+	line := 0
 	if m := yamlLine.FindStringSubmatch(msg); m != nil && m[1] != "" {
-		e.Line, _ = strconv.Atoi(m[1])
+		line, _ = strconv.Atoi(m[1])
 	}
-	return e
+	return newError(line, 0, "invalid YAML: "+yamlLine.ReplaceAllString(msg, ""))
 }
 
 // ---- node access: every read goes through visit, which counts and bounds ----
@@ -279,10 +312,21 @@ func (p *parser) scalar(n *yaml.Node, depth int, what string) (string, error) {
 }
 
 // template checks the ${{ }} syntax of a string, without evaluating it.
+//
+// A scalar reached through an alias is the anchored node itself, so each node
+// is parsed once: re-parsing it per visit multiplied the parser's cost by the
+// number of aliases (the bytes were charged, the parse's allocations were not).
 func (p *parser) template(at *yaml.Node, s string) error {
+	if p.tmplOK[at] {
+		return nil
+	}
 	if _, err := expr.ParseTemplate(s, p.lim.Expr); err != nil {
 		return errAt(at, "%v", err)
 	}
+	if p.tmplOK == nil {
+		p.tmplOK = map[*yaml.Node]bool{}
+	}
+	p.tmplOK[at] = true
 	return nil
 }
 
@@ -408,7 +452,7 @@ func (p *parser) workflow(root *yaml.Node) (*Workflow, error) {
 	for _, id := range w.JobOrder {
 		for _, need := range w.Jobs[id].Needs {
 			if _, ok := w.Jobs[need]; !ok {
-				return nil, &Error{Line: w.Jobs[id].Line, Msg: fmt.Sprintf("job %q needs unknown job %q", id, need)}
+				return nil, newError(w.Jobs[id].Line, 0, fmt.Sprintf("job %q needs unknown job %q", id, need))
 			}
 		}
 	}
@@ -1152,12 +1196,21 @@ func (p *parser) toAny(n *yaml.Node, depth int) (any, error) {
 			}
 			f, err := strconv.ParseFloat(strings.ReplaceAll(n.Value, "_", ""), 64)
 			if err != nil {
+				var ne *strconv.NumError
+				if errors.As(err, &ne) && errors.Is(ne.Err, strconv.ErrRange) {
+					return nil, errAt(n, "a number must be finite") // 1e999 is +Inf
+				}
 				if i, err2 := strconv.ParseInt(n.Value, 0, 64); err2 == nil {
 					return float64(i), nil
 				}
 				return n.Value, p.template(n, n.Value)
 			}
-			return f, nil // an overflow is an error above, never an infinity
+			// ParseFloat reads "nan", "inf", "-inf" and "infinity" in any case,
+			// which an explicit !!float or !!int tag can put in a matrix value
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, errAt(n, "a number must be finite")
+			}
+			return f, nil
 		}
 		return n.Value, p.template(n, n.Value)
 	case yaml.SequenceNode:

@@ -17,12 +17,18 @@ func FuzzParse(f *testing.F) {
 		}
 	}
 	f.Add([]byte(full))
+	for _, d := range reproductions() {
+		f.Add(d)
+	}
 	lim := Limits{MaxBytes: 1 << 16, MaxDepth: 16, MaxNodes: 2000, MaxScalar: 4096, MaxJobs: 8, MaxSteps: 8, MaxMatrixAxes: 4, MaxAxisValues: 8}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		w, err := Parse(data, lim)
 		if err != nil {
 			if strings.Contains(err.Error(), "\x00") {
 				t.Errorf("error carries raw input bytes: %q", err)
+			}
+			if len(err.Error()) > maxErrText {
+				t.Errorf("error of %d bytes echoes the document", len(err.Error()))
 			}
 			return
 		}

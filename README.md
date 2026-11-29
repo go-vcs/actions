@@ -10,18 +10,62 @@
 GitHub Actions workflow engine and gitea-runner protocol server. Part of
 [go-vcs](https://github.com/go-vcs), a light, secure Git forge.
 
-Status: **in progress, not tagged yet**. This is milestone 5 of the
+Status: **v0.1.0**, the first release. This is milestone 5 of the
 [design](https://github.com/go-vcs/forge/blob/main/docs/design.md): workflow
 parsing and planning (matrix, `needs`, expressions) and the server side of the
-gitea-runner protocol, reusable without the forge.
+gitea-runner protocol, reusable without the forge. The gitea-runner protocol
+server is not started.
 
 | Part | State |
 | --- | --- |
 | `expr`, the `${{ }}` expression evaluator | available (one work budget per template, counted in bytes; per-tenant caps on `hashFiles`) |
 | `workflow`, the workflow YAML parser | available |
-| the planner, `plan` (matrix, `needs`) | coming: under review, not in `main` |
-| conformance suite | coming: under review, not in `main` |
+| the planner, `plan` (triggers, path filters, matrix, `needs`) | available |
+| conformance suite (`conformance/`, against act v0.2.99) | available |
 | gitea-runner protocol server | not started |
+
+## Measured cost of the planner
+
+One `EventMeter` per event meters path filters whatever the number of
+workflows. An ordinary push, real change first or no file matching (first
+measurement, in `plan`'s round 5):
+
+| patterns x files x bytes | units, match first | units, whole list read | time |
+| --- | --- | --- | --- |
+| 50 x 3000 x 180 | 1,885 | 900,850 | 2.1 ms |
+| 100 x 3000 x 90 | 3,735 | 1,801,700 | 4.2 ms |
+| 200 x 3000 x 58 | 7,535 | 3,603,500 | 8.6 ms |
+| 200 x 1000 x 120 | 7,535 | 1,203,500 | 3.0 ms |
+
+All are accepted. The ceiling (`EventCeiling`, 2^28 units) is about 0.8 s of one
+core at 2.9 ns a unit; spending all of it took 1.5 to 3.4 s at a load of 60, so
+those are upper bounds, and a quiet-machine run is a follow-up. 50 hostile
+workflows on one push were refused at the ceiling in 480 ms of CPU (load 18 to
+21, also an upper bound), where per-workflow budgets had cost 132.7 s.
+
+## Known follow-ups
+
+Recorded in the bodies of #5, #6 and #7; none blocks v0.1.0.
+
+- `plan`: `release/[` is accepted by act and refused by us at parse time; the
+  meter is per event, and a cumulative meter across `ShouldRun` calls is not
+  built; `NewEventMeter` can still be called once per workflow (the
+  one-meter-per-event rule is documented, not enforced); the ceiling time has
+  not been re-measured at low load; `TestRound11OrdinaryPushesAreAcceptedAndCheap`
+  has a loose 200 ms bound (54.8 ms on a hosted runner); `timeout-minutes` is an
+  integer, so a masked value that reads as one is the timeout and is not
+  replaced there.
+- `conformance`: the corpus has no table-path patterns (`**/*.go`, `?`, `+`);
+  its 400 corpus results are discarded (only the five pattern workflows under
+  `testdata/patterns` assert an answer); the module has no govulncheck, 386 or
+  race job in CI.
+- `expr`, fairness: 4 tenants with 64 calls in flight each exhaust the global
+  256 and deny every other tenant. A per-tenant share of the backstop, or a
+  reserved slice for tenants below their cap, is the fix.
+- `expr`, host contexts: a context `[]string` of 1M elements is refused at the
+  default budget (16.7M units) while the same data as `[]any` costs 1M units.
+  The recommendation is to normalise host contexts once per Env, outside the
+  document budget, under a ceiling the host sets.
 
 ## `expr`: the expression language
 

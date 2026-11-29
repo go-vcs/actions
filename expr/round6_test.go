@@ -128,6 +128,9 @@ func TestRound6TenantSaturationDoesNotReachAnotherTenant(t *testing.T) {
 	if v, err := Evaluate("hashFiles('a')", &Env{Tenant: "a", Files: okFiles{}}); err != nil || v != "h" {
 		t.Errorf("tenant a after its calls returned: %v %v", v, err)
 	}
+	// Evaluate returns when the result is sent, before the call's goroutine
+	// runs its deferred release: the last call may still hold its slot.
+	settle(t)
 	slots.mu.Lock()
 	defer slots.mu.Unlock()
 	if len(slots.m) != 0 {

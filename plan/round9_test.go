@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,17 @@ import (
 // directly: the parser refuses some of what a caller of the planner can hand it.
 func onPush(cfg workflow.Event) *workflow.Workflow {
 	return &workflow.Workflow{On: map[string]*workflow.Event{"push": &cfg}}
+}
+
+// skipBig skips a test of a push so large that its work does not fit the 31
+// bits of a 32-bit platform's counter: there such a push is REFUSED with a
+// budget error, by design (TestRound9FilterNeedEdges and
+// TestRound9ForFilterRefusesWhatCannotBeCounted hold that refusal everywhere).
+func skipBig(t testing.TB) {
+	t.Helper()
+	if strconv.IntSize == 32 {
+		t.Skip("the work of this push does not fit a 32-bit counter: it is refused there")
+	}
 }
 
 // An error of a filter is returned by every path that can raise one: a pattern
@@ -205,6 +217,7 @@ func TestRound9TickChecksTheClockEvery64Charges(t *testing.T) {
 // A deadline that passes WHILE a filter works stops it with an error, long
 // before the work would have ended.
 func TestRound9DeadlineStopsWorkInProgress(t *testing.T) {
+	skipBig(t)
 	class := "[" + strings.Repeat("abcdefghij", 10) + "]"
 	w := parse(t, "on:\n  push:\n    paths: ['"+strings.Repeat(class, 9)+"z']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
 	files := make([]string, MaxFiles)

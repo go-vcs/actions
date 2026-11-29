@@ -55,6 +55,7 @@ func TestRound5DefaultNameIsBounded(t *testing.T) {
 
 func TestRound5PathFiltersShareOneBudget(t *testing.T) {
 	skipTiming(t)
+	skipBig(t)
 	w := parse(t, "on:\n  push:\n    paths: ['"+strings.Repeat("*", 1000)+"b']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
 	files := make([]string, MaxFiles)
 	for i := range files {

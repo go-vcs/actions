@@ -160,6 +160,7 @@ func hostileScenarios() map[string]scenario {
 
 func TestCostPerChargedUnit(t *testing.T) {
 	skipTiming(t)
+	skipBig(t) // the hostile scenarios hold up to 5e8 units; the ns bounds are calibrated for 64-bit
 	check := func(group string, all map[string]scenario) {
 		for name, s := range all {
 			w, err := workflow.Parse([]byte(s.src), workflow.DefaultLimits())

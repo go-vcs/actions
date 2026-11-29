@@ -7,6 +7,7 @@ package conformance
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -194,6 +195,10 @@ func TestWorkflowConformance(t *testing.T) {
 		if !reflect.DeepEqual(sortedCopy(ae), sortedCopy(oe)) {
 			rec("events act=%v ours=%v", sortedCopy(ae), sortedCopy(oe))
 		}
+		// one plan per DOCUMENT, as a caller has: its budget is shared by every
+		// job, filter and condition of the workflow
+		pl := plan.New(ow, plan.Options{})
+		feedPlan(t, filepath.Base(f), ow, pl, rec)
 		for id, aj := range aw.Jobs {
 			oj := ow.Jobs[id]
 			if !reflect.DeepEqual(sortedCopy(aj.Needs()), sortedCopy(oj.Needs)) {
@@ -203,7 +208,11 @@ func TestWorkflowConformance(t *testing.T) {
 			if merr != nil || oj.Strategy == nil || oj.Strategy.Matrix == nil {
 				continue
 			}
-			jobs, perr := plan.New(ow, plan.Options{}).Expand(id, nil)
+			jobs, perr := pl.Expand(id, nil)
+			if errors.Is(perr, plan.ErrBudget) {
+				rec("job %s: the plan refused a corpus workflow: %v", id, perr)
+				continue
+			}
 			if perr != nil || (len(jobs) == 1 && jobs[0].Deferred) {
 				continue // the matrix reads a context act could not read either
 			}

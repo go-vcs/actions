@@ -28,6 +28,8 @@ func feedPlan(t *testing.T, name string, w *workflow.Workflow, p *plan.Plan, rec
 	refused := func(what string, err error) {
 		if errors.Is(err, plan.ErrBudget) {
 			rec("%s: the plan refused a corpus workflow: %v", what, err)
+		} else if err != nil {
+			rec("%s: the plan failed on a corpus workflow: %v", what, err)
 		}
 	}
 	files := []string{"README.md", "src/main.go", "docs/guide/index.md", ".github/workflows/ci.yml", "a/b/c/d/e/f.txt"}

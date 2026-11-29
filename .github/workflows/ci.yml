@@ -38,6 +38,10 @@ jobs:
             echo "::error::these files are not gofmt-clean:"; echo "$unformatted"; exit 1
           fi
       - run: go test -count=1 ./...
+      # the conformance corpus is its own module: the root's ./... skips it
+      - name: conformance
+        working-directory: conformance
+        run: go test -count=1 ./...
 
   # A 32-bit int is where a sum or a product of sizes wraps: the work budget is
   # tested there too (a linux/amd64 runner executes 386 binaries).

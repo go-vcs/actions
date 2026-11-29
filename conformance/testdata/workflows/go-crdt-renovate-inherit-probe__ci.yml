@@ -1,0 +1,24 @@
+name: ci
+
+# This repository exists to answer go-crdt/.github#45: does a repository that
+# carries NO Renovate config file receive the organisation's default.json
+# through inheritConfig? The pin below is the witness: only default.json's
+# go-install regex manager can see it, so it appears on this repository's
+# dependency dashboard only if the inherited config was applied.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go install github.com/go-fleettools/fuzzrun@v0.7.0

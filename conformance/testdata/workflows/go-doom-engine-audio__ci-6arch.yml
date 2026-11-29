@@ -1,0 +1,173 @@
+# go-doom/engine 6-arch CI -- vet + tests on the pure-Go engine path on
+# every 64-bit arch (amd64 / arm64 / riscv64 / loong64 / ppc64le / s390x).
+# Pairs with go.yml (host-side cgo demos under example/ + ebitengine, amd64-
+# only). Per the org conformance standard, the engine + TamaGo backend
+# layer validates on the same six targets the go-quake1 family does.
+#
+# Scope:
+#   - root package (doom.go, seed.go, ...)
+#   - backend/audiolog
+#   - backend/tamago
+#   - cmd/harvest-reference
+#   - embedwad
+#
+# Excludes example/* + cgo-bound demos -- those build only on amd64 with
+# SDL/GL/ebitengine and are covered by the existing go.yml.
+
+name: ci-6arch
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: off
+  CGO_ENABLED: 0
+
+jobs:
+  test:
+    name: vet + test (amd64, CGO=0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.2'
+          check-latest: true
+
+      - run: go version
+
+      - name: list pure-Go packages
+        id: pkgs
+        run: |
+          pkgs=$(go list ./... | grep -vE '/(example|reference)/' | tr '\n' ' ')
+          echo "PURE_GO_PKGS=$pkgs" >> $GITHUB_ENV
+
+      - name: go vet
+        # -unsafeptr=false: doom.go is mechanically transpiled from the
+        # original id Software C and threads WAD I/O through the idiom
+        # (uintptr)(unsafe.Pointer(&buf)) -> w_Read(...), which the
+        # unsafeptr analyzer flags as "possible misuse" on every such call.
+        # These are not real defects (the pointer is consumed immediately by
+        # the read, never stored as a uintptr across a call), and rewriting
+        # them would mean hand-editing the transpiled C port. Every OTHER
+        # vet analyzer stays on, so unreachable-code / self-assignment /
+        # printf / etc. regressions are still caught.
+        run: go vet -unsafeptr=false $PURE_GO_PKGS
+
+      - name: go test
+        run: go test $PURE_GO_PKGS
+
+      # The wasmbox client (cmd/doom-wasmbox + backend/wasmbox) only links for
+      # the browser; its js/wasm files are invisible to the host builds above.
+      - name: vet + build the wasmbox client (js/wasm)
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: |
+          go vet -unsafeptr=false ./backend/wasmbox/ ./cmd/doom-wasmbox/ ./ociblob/ ./wadcheck/
+          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/doom.wasm" ./cmd/doom-wasmbox/
+          ls -l "$RUNNER_TEMP/doom.wasm"
+
+      # The WAD directory validator and the OCI manifest reader take untrusted
+      # bytes from the network: fuzz each for a while on every change.
+      - name: fuzz the untrusted-input parsers
+        run: |
+          go test -run '^$' -fuzz '^FuzzValidate$' -fuzztime 30s ./wadcheck/
+          go test -run '^$' -fuzz '^FuzzManifest$' -fuzztime 30s ./ociblob/
+
+  test-arm64:
+    name: test (arm64, native CGO=0)
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.2'
+          check-latest: true
+
+      - run: go version
+
+      - name: list pure-Go packages
+        run: |
+          pkgs=$(go list ./... | grep -vE '/(example|reference)/' | tr '\n' ' ')
+          echo "PURE_GO_PKGS=$pkgs" >> $GITHUB_ENV
+
+      - name: go test
+        run: go test $PURE_GO_PKGS
+
+  emulated:
+    name: test (${{ matrix.arch }}, qemu CGO=0)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: riscv64
+            image: debian:trixie
+            qemu_cpu: rv64,v=true,vlen=128
+          - arch: loong64
+            image: ghcr.io/loong64/debian:trixie
+            qemu_cpu: la464
+          - arch: ppc64le
+            image: debian:trixie
+            qemu_cpu: power9
+          - arch: s390x
+            image: debian:trixie
+            qemu_cpu: qemu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.2'
+          check-latest: true
+
+      - run: go version
+
+      - name: register QEMU binfmt handlers
+        run: docker run --privileged --rm tonistiigi/binfmt --install all
+
+      - name: cross-compile test binaries
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p _qemu
+          pkgs=$(go list ./... | grep -vE '/(example|reference)/')
+          for pkg in $pkgs; do
+            name=$(echo "$pkg" | tr '/.' '__')
+            if go test -c -o "_qemu/${name}.test" "$pkg"; then
+              echo "built ${name}.test for $pkg"
+            else
+              echo "no test binary for $pkg (no tests?)"
+            fi
+          done
+
+      - name: run test binaries under QEMU (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bins=(_qemu/*.test)
+          if [ ${#bins[@]} -eq 0 ]; then
+            echo "::error::no test binaries were built for ${{ matrix.arch }}"
+            exit 1
+          fi
+          for bin in "${bins[@]}"; do
+            echo "::group::$bin (${{ matrix.arch }})"
+            docker run --rm \
+              --platform "linux/${{ matrix.arch }}" \
+              -e QEMU_CPU='${{ matrix.qemu_cpu }}' \
+              -v "$PWD:/work" -w /work \
+              ${{ matrix.image }} \
+              "/work/$bin" -test.v
+            echo "::endgroup::"
+          done

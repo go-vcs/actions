@@ -1,0 +1,9 @@
+# expect: push=true pull_request=false
+# '*' stops at '/': src/main.go is under src/, no changed file is a top-level .go
+on:
+  push:
+    paths: ['src/*.go']
+  pull_request:
+    paths: ['*.go']
+jobs:
+  a: {runs-on: ubuntu-latest, steps: [{run: a}]}

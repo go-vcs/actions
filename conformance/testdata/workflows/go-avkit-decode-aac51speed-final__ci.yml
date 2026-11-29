@@ -1,0 +1,235 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# CI pins the Go release below (Renovate moves it). The go.mod floor is 1.27.1.
+jobs:
+  # Every file must be gofmt-clean.
+  gofmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::these files are not gofmt-clean:"; echo "$unformatted"
+            exit 1
+          fi
+
+  # Build, vet, race-test, and gate every statement of the library: covergate
+  # reads the profile itself, because `go tool cover -func` prints 99.97% as
+  # 100.0%. The tools module (the ffmpeg oracle harness and covergate) is tested
+  # on the same three systems; its own tests skip what needs ffmpeg.
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # PowerShell splits `-coverprofile=cover.out` at the dot.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - run: go version
+      - run: go vet ./...
+      - run: go build ./...
+      - name: Test with the race detector and write the coverage profile
+        run: go test -race -coverprofile=cover.out ./...
+      - name: Coverage gate, every statement
+        working-directory: tools
+        run: go run ./covergate ../cover.out
+      - name: Tools module
+        working-directory: tools
+        run: go vet ./... && go test ./...
+
+  # A stream is untrusted input. The corpus in testdata/fuzz runs as ordinary
+  # tests above; this job also mutates it for a while. A crash fails the job and
+  # go test prints the input it found, to be committed to the corpus with its fix.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - run: go test -run XXX -fuzz FuzzDecodeSample -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzDecodeAnnexB -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzParseAVCC -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzHEVCSample -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzHEVCAnnexB -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzParseHVCC -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzFLACSample -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzFLACConfig -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzMP3Sample -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzOpusSample -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzOpusConfig -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzAACFrame -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzAACDecode -fuzztime 60s .
+      - run: go test -run XXX -fuzz FuzzAACConfig -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzAACADTS -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzGaplessPad -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzPSData -fuzztime 20s .
+      - run: go test -run XXX -fuzz FuzzPSApply -fuzztime 20s .
+      # A file sizes the PCM DecodeAudioTrack returns, so it runs under limits too.
+      - run: ulimit -v 4194304 && GOMEMLIMIT=1GiB go test -run XXX -fuzz FuzzAudioTrack -fuzztime 60s .
+      # An MP4 or Matroska file sizes the work PosterFrame does, so this target
+      # runs under a memory limit: GOMEMLIMIT for the Go heap, ulimit -v (4 GiB)
+      # for everything else. A bound that fails to refuse is an out of memory
+      # crash here, not a test failure on a large host.
+      - run: ulimit -v 4194304 && GOMEMLIMIT=1GiB go test -run XXX -fuzz FuzzPosterFrame -fuzztime 60s .
+
+  # Opus conformance (RFC 6716 section 6, RFC 8251 section 11): opus_compare must
+  # pass on the official vectors. The archive is 74 MB and the IETF Trust's BSD
+  # licence allows redistribution, but it is fetched rather than committed; its
+  # SHA-256 is pinned and every file is checked against the SHA-1 of RFC 8251.
+  opus-vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      # The archive is cached under its own SHA-256, so a run that has seen it
+      # does not touch opus-codec.org, and the download retries every error:
+      # curl's --retry alone skips a TLS handshake failure (exit 35), which
+      # turned main red on 2026-11-10 (go-avkit/decode#29).
+      - name: cache the vectors
+        id: vectors
+        uses: actions/cache@v6.1.0
+        with:
+          path: vectors.tar.gz
+          key: opus-vectors-6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55
+      - name: fetch the vectors
+        if: steps.vectors.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL --retry 10 --retry-all-errors --retry-delay 3 --connect-timeout 30 -C - -o vectors.tar.gz https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz
+      - name: unpack the vectors
+        run: |
+          echo "6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55  vectors.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/opus" && tar -xzf vectors.tar.gz -C "$RUNNER_TEMP/opus"
+      - name: opus_compare on every vector
+        run: OPUS_VECTORS_DIR="$RUNNER_TEMP/opus/opus_newvectors" go test -run 'TestOpusConformance$' -v -count=1 .
+
+  # ISO/IEC 14496-26 AAC-LC streams and reference waveforms: read out of ISO's
+  # archives by range request, each member checked against the SHA-256 pinned in
+  # testdata/aac-conformance.txt (a mismatch fails the step). Never committed.
+  aac-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+      - name: fetch the streams
+        working-directory: tools
+        run: go run ./aacconf fetch "$RUNNER_TEMP/aacconf" ../testdata/aac-conformance.txt
+      - name: decode them
+        run: AAC_CONFORMANCE_DIR="$RUNNER_TEMP/aacconf" go test -run 'TestAACConformance$' -v -count=1 .
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - run: govulncheck ./...
+      - run: govulncheck ./...
+        working-directory: tools
+
+  # The six supported 64-bit targets: amd64/arm64 natively, the rest under
+  # qemu-user. s390x is big-endian, so it is also the byte-order gate for the
+  # length prefixes and the avcC reader.
+  arch-native:
+    name: arch ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    label: amd64 }
+          - { os: ubuntu-24.04-arm, label: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - run: go env GOARCH && go test ./...
+
+  # The one 32-bit target, where int is 32 bits wide: a length converted to int
+  # before it is compared wraps only here. It runs natively on the amd64 runner.
+  # Coverage is gated on the 64-bit lanes; this one only vets and tests.
+  arch-386:
+    name: arch 386
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      - run: GOARCH=386 go vet ./...
+      - run: GOARCH=386 go test ./...
+
+  arch-qemu:
+    name: arch ${{ matrix.goarch }} (qemu)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: riscv64, qemu: qemu-riscv64-static }
+          # loong64 carries a known upstream code-generation defect,
+          # golang/go#81000, that this lane cannot fully rule out: float to
+          # integer conversions are declared with a floating-point output on
+          # LOONG64, and an integer that inherits an FP register is spilled
+          # with an 8-byte store, which destroys its neighbour when it is a
+          # byte. go.264 stores pictures as bytes. If this lane goes red on
+          # loong64 alone, suspect that before the code. See
+          # go-avkit/avkit .github/workflows/ci.yml for the full account.
+          - { goarch: loong64, qemu: qemu-loongarch64-static }
+          - { goarch: ppc64le, qemu: qemu-ppc64le-static }
+          - { goarch: s390x,   qemu: qemu-s390x-static }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+      # `qemu-user-static` is a virtual package on Ubuntu 26.04; install the
+      # dynamic emulators, which is all `go test -exec` needs, and accept either
+      # name below.
+      - name: install qemu user-mode emulators
+        timeout-minutes: 10
+        run: sudo apt-get update && sudo apt-get install -y qemu-user qemu-user-binfmt
+      - name: Test under qemu (${{ matrix.goarch }})
+        run: |
+          base="${{ matrix.qemu }}"
+          q=""
+          for cand in "$base" "${base%-static}"; do
+            command -v "$cand" >/dev/null 2>&1 && q="$cand" && break
+          done
+          # A missing emulator FAILS this lane: a lane that reports success for
+          # an architecture it never ran is the outcome this matrix rules out.
+          if [ -z "$q" ]; then
+            echo "::error::no qemu user emulator for ${{ matrix.goarch }} (looked for $base and ${base%-static})"
+            exit 1
+          fi
+          echo "running ${{ matrix.goarch }} under $q"
+          GOARCH=${{ matrix.goarch }} go test -exec="$q" ./...

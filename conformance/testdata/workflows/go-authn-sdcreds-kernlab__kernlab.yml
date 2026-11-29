@@ -1,0 +1,62 @@
+name: kernlab
+
+# Private flaky-lane measurement: the two OpenBSD VM lanes of sdcreds' ci.yml
+# (tree 3d06667, v0.3.1), repeated 30 times each. A kernel crash leaves the VM
+# in ddb, so the 25 minute job timeout plus the console log is the signal.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  openbsd-vm:
+    name: openbsd ${{ matrix.version }} rep ${{ matrix.rep }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        version: ["8.0", "7.9"]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.27"
+      - name: build the binaries on the runner
+        env:
+          GOOS: openbsd
+          GOARCH: amd64
+        run: |
+          mkdir obsd
+          go build -o obsd/sdcreds ./cmd/sdcreds
+          go test -c -o obsd/run.test ./cmd/sdcreds/
+          go test -c -o obsd/delivery.test ./delivery/
+      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: openbsd
+          architecture: x86-64
+          version: ${{ matrix.version }}
+          shell: sh
+          memory: 2G
+          cpu_count: 2
+          sync_files: runner-to-vm
+          run: |
+            set -eu
+            uname -a
+            # hw.uuid: the CI VMs have none, so both branches of that decision run through
+            # the hwUUID seam (TestHostKey*); the test of the real sysctl skips there.
+            sudo -n install -d -o root -g wheel -m 755 /usr/local/libexec/sdcreds-ci
+            sudo -n install -o root -g wheel -m 755 obsd/sdcreds /usr/local/libexec/sdcreds-ci/sdcreds
+            chmod 755 obsd/run.test obsd/delivery.test
+            # Each test binary runs from its own package directory: the tests read
+            # files (the embedded images, testdata) by a path relative to it.
+            bin=$PWD/obsd
+            (cd delivery && sudo -n "$bin/delivery.test" -test.v -test.timeout 5m)
+            (cd cmd/sdcreds && sudo -n env SDCREDS_BIN=/usr/local/libexec/sdcreds-ci/sdcreds "$bin/run.test" -test.v -test.timeout 5m)

@@ -1,0 +1,9 @@
+# expect: push=true pull_request=false
+# a class, and its negation
+on:
+  push:
+    paths: ['src/[a-m]ain.go']
+  pull_request:
+    paths: ['src/[!a-m]ain.go']
+jobs:
+  a: {runs-on: ubuntu-latest, steps: [{run: a}]}

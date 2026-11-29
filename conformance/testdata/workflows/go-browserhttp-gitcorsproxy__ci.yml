@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+
+env:
+  GOWORK: "off"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # The race detector needs cgo at test time; the library itself stays
+    # CGO-free, which the cross-build job proves with CGO_ENABLED=0.
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.3"
+      - name: Gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "gofmt needs to be run on:"
+            echo "$out"
+            exit 1
+          fi
+      - name: Vet
+        run: CGO_ENABLED=0 go vet ./...
+      - name: Test with coverage (race)
+        run: go test -race -covermode=atomic -coverprofile=cover.out ./...
+      - name: Fuzz (30s per target; the committed corpus also runs in the tests above)
+        run: |
+          go test -run='^$' -fuzz='^FuzzRedactHost$' -fuzztime=30s .
+          go test -run='^$' -fuzz='^FuzzRefusalLog$' -fuzztime=30s .
+          go test -run='^$' -fuzz='^FuzzRoute$' -fuzztime=30s .
+      - name: Enforce 100% coverage
+        run: |
+          go tool cover -func=cover.out
+          pct=$(go tool cover -func=cover.out | awk '/^total:/{print $3}' | tr -d '%')
+          awk -v p="$pct" 'BEGIN{exit (p+0<100.0)?1:0}'
+
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.3"
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: govulncheck
+        run: govulncheck ./...
+
+  cross-build:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux/amd64
+          - linux/arm64
+          - linux/riscv64
+          - linux/ppc64le
+          - linux/s390x
+          - linux/loong64
+          - darwin/amd64
+          - darwin/arm64
+          - windows/amd64
+          - js/wasm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.3"
+      - name: Build ${{ matrix.target }}
+        run: |
+          export GOOS=$(echo "${{ matrix.target }}" | cut -d/ -f1)
+          export GOARCH=$(echo "${{ matrix.target }}" | cut -d/ -f2)
+          go build ./...

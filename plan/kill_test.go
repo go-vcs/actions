@@ -66,7 +66,7 @@ func TestExpandRefusesTemplateSyntaxErrors(t *testing.T) {
 
 func TestExpandUnknownJob(t *testing.T) {
 	w := parse(t, "on: push\njobs:\n  a: {runs-on: x, steps: [{run: y}]}\n")
-	if _, err := Expand(w, "zz", Options{}); err == nil || !strings.Contains(err.Error(), "unknown job") {
+	if _, err := New(w, Options{}).Expand("zz", nil); err == nil || !strings.Contains(err.Error(), "unknown job") {
 		t.Errorf("%v", err)
 	}
 	// a needs naming a job the map does not hold
@@ -144,7 +144,7 @@ func TestEvalMatrixErrors(t *testing.T) {
 		{"exclude error", &workflow.Matrix{ExcludeExpr: "e"}, fail, "sentinel"},
 		{"exclude shape", &workflow.Matrix{ExcludeExpr: "e"}, val(1.0), "array of objects"},
 	} {
-		_, err := evalMatrix(c.m, c.ev)
+		_, err := evalMatrix(c.m, c.ev, tb())
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.name, err)
 		}
@@ -152,29 +152,30 @@ func TestEvalMatrixErrors(t *testing.T) {
 	// the happy shape of each, so a refusal is not simply unconditional
 	d, err := evalMatrix(&workflow.Matrix{Expr: "e"}, val(map[string]any{
 		"b": []any{1.0}, "a": []any{2.0}, "include": []any{map[string]any{"x": 1.0}}, "exclude": []any{map[string]any{"a": 2.0}},
-	}))
+	}), tb())
 	if err != nil || strings.Join(d.order, ",") != "a,b" || len(d.include) != 1 || len(d.exclude) != 1 {
 		t.Errorf("%+v %v", d, err)
 	}
 }
 
-func nop(int) {}
+// tb is a budget as a plan has one, for the internals tested alone.
+func tb() *budget { return New(&workflow.Workflow{}, Options{}).b }
 
 func TestExpandNoJobsAndEmptyAxis(t *testing.T) {
 	d := &matrixDef{axes: map[string][]any{"a": {1.0}}, order: []string{"a"}, exclude: []map[string]any{{"a": 1.0}}}
-	if _, err := d.expand(10, nop); err == nil || !strings.Contains(err.Error(), "no jobs") {
+	if _, err := d.expand(10, tb()); err == nil || !strings.Contains(err.Error(), "no jobs") {
 		t.Errorf("all excluded: %v", err)
 	}
-	if _, err := (&matrixDef{axes: map[string][]any{}}).expand(10, nop); err == nil || !strings.Contains(err.Error(), "no jobs") {
+	if _, err := (&matrixDef{axes: map[string][]any{}}).expand(10, tb()); err == nil || !strings.Contains(err.Error(), "no jobs") {
 		t.Errorf("no axes: %v", err)
 	}
 	d = &matrixDef{axes: map[string][]any{"a": {}}, order: []string{"a"}}
-	if _, err := d.expand(10, nop); err == nil || !strings.Contains(err.Error(), "empty") {
+	if _, err := d.expand(10, tb()); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Errorf("empty axis: %v", err)
 	}
 	// an exclude entry naming a key the combination lacks does not match it
 	d = &matrixDef{axes: map[string][]any{"a": {1.0}}, order: []string{"a"}, exclude: []map[string]any{{"zz": 1.0}, {"a": 2.0}}}
-	if c, err := d.expand(10, nop); err != nil || len(c) != 1 {
+	if c, err := d.expand(10, tb()); err != nil || len(c) != 1 {
 		t.Errorf("%v %v", c, err)
 	}
 }
@@ -187,7 +188,7 @@ func TestCancelledStatus(t *testing.T) {
 	}
 	b := p.Jobs[1]
 	for r, want := range map[Result]bool{Cancelled: true, Success: false, Failure: false, Skipped: false} {
-		got, err := b.ShouldRun(map[string]Result{"a": r}, Options{})
+		got, err := b.ShouldRun(map[string]Result{"a": r}, nil)
 		if err != nil || got != want {
 			t.Errorf("cancelled() after %s: %v %v", r, got, err)
 		}
@@ -195,13 +196,14 @@ func TestCancelledStatus(t *testing.T) {
 }
 
 func TestShouldRunEvaluationError(t *testing.T) {
-	j := &Job{ID: "z", If: "fromJSON('{')"}
-	_, err := j.ShouldRun(nil, Options{})
+	p := New(&workflow.Workflow{}, Options{})
+	j := &Job{ID: "z", If: "fromJSON('{')", plan: p}
+	_, err := j.ShouldRun(nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "if:") {
 		t.Errorf("%v", err)
 	}
-	j = &Job{ID: "z", If: "1 +"}
-	if _, err = j.ShouldRun(nil, Options{}); err == nil || !strings.Contains(err.Error(), "if:") {
+	j = &Job{ID: "z", If: "1 +", plan: p}
+	if _, err = j.ShouldRun(nil, nil); err == nil || !strings.Contains(err.Error(), "if:") {
 		t.Errorf("%v", err)
 	}
 }
@@ -217,7 +219,7 @@ func TestMatchesRefusesBadPatterns(t *testing.T) {
 		{"paths-ignore", "push: {paths-ignore: ['[']}", Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}}},
 	} {
 		w := parse(t, "on:\n  "+c.on+"\njobs:\n  a: {runs-on: x, steps: [{run: y}]}\n")
-		if ok, err := Matches(w, c.ev); err == nil || ok {
+		if ok, err := New(w, Options{}).Matches(c.ev); err == nil || ok {
 			t.Errorf("%s: %v %v", c.name, ok, err)
 		}
 	}

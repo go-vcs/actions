@@ -25,6 +25,15 @@ type atom struct {
 	rep  byte   // 0 exactly one, '?' zero or one, '+' one or more
 }
 
+// weight is what one cell of the match table costs for this atom: a class
+// tests the byte against every one of its ranges.
+func (a atom) weight() int {
+	if a.kind == 'c' {
+		return 1 + len(a.set)/2
+	}
+	return 1
+}
+
 func (a atom) matches(c byte) bool {
 	switch a.kind {
 	case 'l':
@@ -98,49 +107,42 @@ func compileGlob(p string) ([]atom, error) {
 // Glob reports whether s matches the pattern, with the GitHub filter syntax:
 // * any run of characters except '/', ** any run, ? zero or one of the
 // preceding character, + one or more of it, [a-z] a class, \ an escape. The
-// match is linear in len(pattern)*len(s).
-func Glob(pattern, s string) (ok bool, err error) {
+// match is linear in len(pattern)*len(s), and every cell is charged to the
+// work budget of the plan.
+func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
+	defer func() {
+		if err != nil {
+			ok = false
+		}
+	}()
 	defer guard(&err)
-	return newMatcher().glob(pattern, s)
+	return p.b.glob(pattern, s)
 }
 
-// MaxFilterWork bounds the cells all the path and ref filters of one event
-// may compute together (each match costs len(pattern atoms) * (len(subject)+1)).
-const MaxFilterWork = 128 << 20
-
-var errFilterBudget = fmt.Errorf("path filters exceed their work budget")
-
-// matcher is the shared state of the filters of one event: each pattern is
-// compiled once, and every match is charged to one budget.
-type matcher struct {
-	left  int
-	cache map[string][]atom
-}
-
-func newMatcher() *matcher { return &matcher{left: MaxFilterWork, cache: map[string][]atom{}} }
-
-// charge refuses by stopping the match: the entry points recover it.
-func (m *matcher) charge(n int) {
-	if n < 0 || n > m.left {
-		panic(stop{errFilterBudget})
-	}
-	m.left -= n
-}
-
-func (m *matcher) glob(pattern, s string) (bool, error) {
+// glob matches under the plan's budget: each pattern is compiled once, and a
+// match is charged what it computes, class ranges included.
+func (b *budget) glob(pattern, s string) (bool, error) {
 	if len(s) > MaxSubject {
 		return false, fmt.Errorf("glob subject longer than %d bytes", MaxSubject)
 	}
-	atoms, ok := m.cache[pattern]
+	atoms, ok := b.globs[pattern]
 	if !ok {
-		m.charge(len(pattern) + 1)
+		b.charge(len(pattern) + 1)
 		var err error
 		if atoms, err = compileGlob(pattern); err != nil {
 			return false, err
 		}
-		m.cache[pattern] = atoms
+		b.globs[pattern] = atoms
 	}
-	m.charge(len(atoms)*(len(s)+1) + 1)
+	weight := 0
+	for _, a := range atoms {
+		weight += a.weight() // at most MaxPattern * (1+512)
+	}
+	cells := len(s) + 1
+	if weight > (b.lim.MaxWork-1)/cells { // the product cannot wrap on 32 bits
+		panic(stop{errPlanBudget})
+	}
+	b.charge(weight*cells + 1)
 	return globMatch(atoms, s), nil
 }
 
@@ -187,12 +189,17 @@ func globMatch(atoms []atom, s string) bool {
 // removes a previous match, a plain one adds it; the last pattern that
 // matches decides. A list of only negations is an error (nothing could ever
 // match), as on GitHub.
-func Filter(patterns []string, s string) (ok bool, err error) {
+func (p *Plan) Filter(patterns []string, s string) (ok bool, err error) {
+	defer func() {
+		if err != nil {
+			ok = false
+		}
+	}()
 	defer guard(&err)
-	return newMatcher().filter(patterns, s)
+	return p.b.filter(patterns, s)
 }
 
-func (m *matcher) filter(patterns []string, s string) (bool, error) {
+func (m *budget) filter(patterns []string, s string) (bool, error) {
 	positive := false
 	for _, p := range patterns {
 		if !strings.HasPrefix(p, "!") {

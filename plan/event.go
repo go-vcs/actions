@@ -33,11 +33,23 @@ var defaultTypes = map[string][]string{
 	"pull_request_target": {"opened", "synchronize", "reopened"},
 }
 
-// Matches reports whether the event triggers the workflow.
-func Matches(w *workflow.Workflow, ev Event) (ok bool, err error) {
+// Matches reports whether the event triggers the workflow of the plan. Its
+// filters are charged to the plan's work budget, and a refusal is never a
+// match: the result is false whenever the error is not nil.
+func (p *Plan) Matches(ev Event) (ok bool, err error) {
+	defer func() {
+		if err != nil {
+			ok = false
+		}
+	}()
 	defer guard(&err)
-	cfg, ok := w.On[ev.Name]
-	if !ok {
+	return p.matches(ev)
+}
+
+func (p *Plan) matches(ev Event) (bool, error) {
+	m := p.b
+	cfg, found := p.w.On[ev.Name]
+	if !found {
 		return false, nil
 	}
 	if cfg == nil {
@@ -56,7 +68,6 @@ func Matches(w *workflow.Workflow, ev Event) (ok bool, err error) {
 	if len(types) > 0 && ev.Action != "" && !hasString(types, ev.Action) {
 		return false, nil
 	}
-	m := newMatcher()
 	hasBranch := len(cfg.Branches)+len(cfg.BranchesIgnore) > 0
 	hasTag := len(cfg.Tags)+len(cfg.TagsIgnore) > 0
 	ref, isTag := ev.Ref, false
@@ -92,7 +103,7 @@ func Matches(w *workflow.Workflow, ev Event) (ok bool, err error) {
 	return pathsMatch(m, cfg, ev.Files)
 }
 
-func refFilter(m *matcher, pos, ignore []string, ref string) (bool, error) {
+func refFilter(m *budget, pos, ignore []string, ref string) (bool, error) {
 	if len(pos) > 0 {
 		return m.filter(pos, ref)
 	}
@@ -111,7 +122,7 @@ func refFilter(m *matcher, pos, ignore []string, ref string) (bool, error) {
 // pathsMatch: with paths, at least one changed file must pass the filter; with
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
-func pathsMatch(m *matcher, cfg *workflow.Event, files []string) (bool, error) {
+func pathsMatch(m *budget, cfg *workflow.Event, files []string) (bool, error) {
 	if len(files) > MaxFiles {
 		return false, fmt.Errorf("more than %d changed files", MaxFiles)
 	}

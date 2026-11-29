@@ -71,20 +71,20 @@ func TestRound5PathFiltersShareOneBudget(t *testing.T) {
 }
 
 func TestRound5MatcherCompilesOnce(t *testing.T) {
-	m := newMatcher()
+	m := tb()
 	for i := 0; i < 3; i++ {
 		if ok, err := m.glob("a*", "abc"); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
 	}
-	if len(m.cache) != 1 {
-		t.Errorf("%d patterns compiled", len(m.cache))
+	if len(m.globs) != 1 {
+		t.Errorf("%d patterns compiled", len(m.globs))
 	}
-	m.left = 2
-	if err := catch(func() { _, _ = m.glob("zz*", "abc") }); !errors.Is(err, errFilterBudget) {
+	m.used = m.lim.MaxWork - 2
+	if err := catch(func() { _, _ = m.glob("zz*", "abc") }); !errors.Is(err, ErrBudget) {
 		t.Errorf("%v", err)
 	}
-	if err := catch(func() { m.charge(-1) }); !errors.Is(err, errFilterBudget) {
+	if err := catch(func() { m.charge(-1) }); !errors.Is(err, ErrBudget) {
 		t.Errorf("negative charge: %v", err)
 	}
 }
@@ -183,7 +183,7 @@ jobs:
         include: [{v: 1, z: 9}, {w: 3}]
         exclude: [{v: 2, o: q}]
     steps: [{run: a}]
-`, []string{"sekret"}, 402},
+`, []string{"sekret"}, 513},
 		{"expr-matrix", `
 on: push
 jobs:
@@ -192,7 +192,7 @@ jobs:
     strategy:
       matrix: ${{ fromJSON('{"v":[1,2],"include":[{"v":1,"k":2}],"exclude":[{"v":2}]}') }}
     steps: [{run: a}]
-`, nil, 202},
+`, nil, 230},
 		{"axis-expr", `
 on: push
 jobs:
@@ -204,7 +204,7 @@ jobs:
         include: ${{ fromJSON('[{"v":1,"k":2}]') }}
         exclude: ${{ fromJSON('[{"v":2}]') }}
     steps: [{run: a}]
-`, nil, 189},
+`, nil, 210},
 		{"deferred", `
 on: push
 jobs:

@@ -2,8 +2,9 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 
 	"github.com/go-vcs/actions/workflow"
 )
@@ -39,7 +40,7 @@ type matrixDef struct {
 	exclude []map[string]any
 }
 
-func evalMatrix(m *workflow.Matrix, ev func(string) (any, error)) (*matrixDef, error) {
+func evalMatrix(m *workflow.Matrix, ev func(string) (any, error), b *budget) (*matrixDef, error) {
 	d := &matrixDef{axes: map[string][]any{}}
 	if m.Expr != "" {
 		v, err := ev(m.Expr)
@@ -50,12 +51,8 @@ func evalMatrix(m *workflow.Matrix, ev func(string) (any, error)) (*matrixDef, e
 		if !ok {
 			return nil, fmt.Errorf("matrix expression must produce an object")
 		}
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys) // an object has no order: alphabetical, documented
-		for _, k := range keys {
+		// an object has no order: by the masked name, documented
+		for _, k := range b.sortedKeys(obj) {
 			switch k {
 			case "include", "exclude":
 				l, err := objectList(obj[k], k)
@@ -131,13 +128,75 @@ func objectList(v any, name string) ([]map[string]any, error) {
 	return out, nil
 }
 
-// same compares two matrix values: JSON values, strings case-sensitively.
-func same(a, b any) bool { return reflect.DeepEqual(a, b) }
+// same compares two matrix values: JSON values, strings case-sensitively. It
+// is a structural walk that charges what it reads (a node, and the bytes of a
+// string up to the first difference), and stops at maxDepth: a comparison is
+// never free, however large the values an expression built. A value of a type
+// JSON has not is equal only to itself, by ==.
+func (b *budget) same(x, y any) bool { return b.sameDeep(x, y, 0) }
 
-func matchesAll(c Combo, entry map[string]any) bool {
-	for k, v := range entry {
+func (b *budget) sameDeep(x, y any, depth int) bool {
+	if depth > maxDepth {
+		panic(stop{fmt.Errorf("matrix value nested deeper than %d", maxDepth)})
+	}
+	b.charge(1)
+	switch v := x.(type) {
+	case nil:
+		return y == nil
+	case string:
+		w, ok := y.(string)
+		if !ok {
+			return false
+		}
+		b.charge(min(len(v), len(w)))
+		return v == w
+	case float64:
+		w, ok := y.(float64)
+		return ok && v == w
+	case bool:
+		w, ok := y.(bool)
+		return ok && v == w
+	case []any:
+		w, ok := y.([]any)
+		if !ok || len(v) != len(w) {
+			return false
+		}
+		for i := range v {
+			if !b.sameDeep(v[i], w[i], depth+1) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		w, ok := y.(map[string]any)
+		if !ok || len(v) != len(w) {
+			return false
+		}
+		// in key order, so the charge of a mismatch does not depend on the
+		// map's iteration order
+		b.charge(len(v))
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			b.charge(len(k) + 1)
+			f, ok := w[k]
+			if !ok || !b.sameDeep(v[k], f, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	if t := reflect.TypeOf(x); t != nil && t.Comparable() && reflect.TypeOf(y) == t {
+		return x == y
+	}
+	return false
+}
+
+func (b *budget) matchesAll(c Combo, entry map[string]any) bool {
+	b.charge(len(entry))
+	for _, k := range slices.Sorted(maps.Keys(entry)) {
+		v := entry[k]
+		b.charge(len(k) + 1)
 		cv, ok := c.Values[k]
-		if !ok || !same(cv, v) {
+		if !ok || !b.same(cv, v) {
 			return false
 		}
 	}
@@ -149,7 +208,8 @@ func matchesAll(c Combo, entry map[string]any) bool {
 // (added to every combination whose original axis values they agree with, or
 // appended as a combination of their own). The count is checked against max
 // before anything is built, and again after the includes.
-func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
+func (d *matrixDef) expand(max int, b *budget) ([]Combo, error) {
+	spend := b.charge
 	total := 1
 	for _, k := range d.order {
 		n := len(d.axes[k])
@@ -190,7 +250,7 @@ func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
 		drop := false
 		for _, e := range d.exclude {
 			spend(len(e) + 1)
-			if len(e) > 0 && matchesAll(c, e) {
+			if len(e) > 0 && b.matchesAll(c, e) {
 				drop = true
 				break
 			}
@@ -207,7 +267,7 @@ func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
 			spend(len(d.order) + len(e) + 2)
 			agree := true
 			for _, k := range d.order {
-				if v, ok := e[k]; ok && !same(combos[i].Values[k], v) {
+				if v, ok := e[k]; ok && !b.same(combos[i].Values[k], v) {
 					agree = false
 					break
 				}
@@ -216,7 +276,7 @@ func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
 				continue
 			}
 			hit = true
-			for _, k := range sortedKeys(e) {
+			for _, k := range b.sortedKeys(e) {
 				if !inOrder(d.order, k) {
 					combos[i].set(k, e[k])
 				}
@@ -224,7 +284,7 @@ func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
 		}
 		if !hit {
 			c := Combo{Values: make(map[string]any, len(e))}
-			for _, k := range sortedKeys(e) {
+			for _, k := range b.sortedKeys(e) {
 				c.set(k, e[k])
 			}
 			combos = append(combos, c)
@@ -240,12 +300,3 @@ func (d *matrixDef) expand(max int, spend func(int)) ([]Combo, error) {
 }
 
 func inOrder(order []string, k string) bool { return hasString(order, k) }
-
-func sortedKeys(m map[string]any) []string {
-	k := make([]string, 0, len(m))
-	for a := range m {
-		k = append(k, a)
-	}
-	sort.Strings(k)
-	return k
-}

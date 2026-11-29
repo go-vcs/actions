@@ -392,7 +392,7 @@ jobs:
 	opt := Options{Contexts: map[string]any{"github": map[string]any{"ref": "refs/heads/main"}}}
 	chk := func(id string, r Result, want bool) {
 		t.Helper()
-		got, err := by[id].ShouldRun(map[string]Result{"a": r}, opt)
+		got, err := by[id].ShouldRun(map[string]Result{"a": r}, opt.Contexts)
 		if err != nil || got != want {
 			t.Errorf("%s after %s: %v %v; want %v", id, r, got, err, want)
 		}
@@ -406,15 +406,18 @@ jobs:
 	chk("d", Failure, true)
 	chk("e", Success, true)
 	chk("e", Failure, false)
-	if got, _ := by["b"].ShouldRun(nil, opt); got {
+	if got, _ := by["b"].ShouldRun(nil, opt.Contexts); got {
 		t.Error("missing result must count as skipped")
 	}
-	if got, err := by["a"].ShouldRun(nil, opt); err != nil || !got {
+	if got, err := by["a"].ShouldRun(nil, opt.Contexts); err != nil || !got {
 		t.Errorf("no needs: %v %v", got, err)
 	}
-	bad := &Job{ID: "z", If: "1 +"}
-	if _, err := bad.ShouldRun(nil, opt); err == nil {
+	bad := &Job{ID: "z", If: "1 +", plan: p}
+	if _, err := bad.ShouldRun(nil, opt.Contexts); err == nil {
 		t.Error("bad condition accepted")
+	}
+	if _, err := (&Job{ID: "z"}).ShouldRun(nil, nil); err == nil {
+		t.Error("a job no plan made has no budget and must be refused")
 	}
 }
 
@@ -514,7 +517,7 @@ func FuzzBuild(f *testing.F) {
 			t.Fatalf("a second build differs: %v", err)
 		}
 		for _, j := range p.Jobs {
-			_, _ = j.ShouldRun(nil, Options{})
+			_, _ = j.ShouldRun(nil, nil)
 		}
 		_, _ = Matches(w, Event{Name: "push", Ref: "refs/heads/main", Files: []string{"a"}})
 	})

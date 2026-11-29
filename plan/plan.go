@@ -85,38 +85,68 @@ type Job struct {
 	// not known yet: call Expand again once they are, with needs in Contexts.
 	Deferred bool          `json:"deferred,omitempty"`
 	Source   *workflow.Job `json:"-"`
+
+	plan *Plan // the plan that made the job: its budget pays for ShouldRun
 }
 
-// Plan is the ordered job instances of a workflow.
+// Plan is the ordered job instances of a workflow, and the owner of the ONE
+// work budget of everything done about that workflow: the trigger filters
+// (Matches, Glob, Filter), the expansion of its jobs (Build, Expand) and the
+// conditions of its job instances (Job.ShouldRun). Limits.MaxWork bounds them
+// together. New is the only constructor of that budget: no exported function
+// creates one from nothing, and a Job that no plan made cannot be evaluated.
 type Plan struct {
 	Workflow string `json:"workflow"`
 	Jobs     []*Job `json:"jobs"` // dependency order, ties by declaration
+
+	w   *workflow.Workflow
+	opt Options
+	b   *budget
 }
 
-// Build plans every job of the workflow.
-func Build(w *workflow.Workflow, opt Options) (plan *Plan, err error) {
-	defer guard(&err)
-	lim := opt.Limits.withDefaults()
-	level, err := levels(w)
-	if err != nil {
+// New is a plan with no job yet, holding the budget of the workflow: call
+// Matches, Resolve and Expand on it.
+func New(w *workflow.Workflow, opt Options) *Plan {
+	b := newBudget(opt)
+	return &Plan{w: w, opt: opt, b: b}
+}
+
+// Build plans every job of the workflow: New, then Resolve.
+func Build(w *workflow.Workflow, opt Options) (*Plan, error) {
+	p := New(w, opt)
+	if err := p.Resolve(); err != nil {
 		return nil, err
 	}
-	b := newBudget(opt) // one budget for the whole workflow
-	p := &Plan{Workflow: b.mask(w.Name)}
+	return p, nil
+}
+
+// Resolve expands every job of the workflow, in dependency order, under the
+// plan's budget.
+func (p *Plan) Resolve() (err error) {
+	defer guard(&err)
+	w, b := p.w, p.b
+	level, err := levels(w)
+	if err != nil {
+		return err
+	}
+	p.Workflow = b.mask(w.Name)
+	p.Jobs = nil
 	for _, id := range orderByLevel(w, level) {
-		jobs, err := expand(w, id, opt, b)
+		jobs, err := p.expand(id, p.opt)
 		if err != nil {
-			return nil, err
+			p.Jobs = nil
+			return err
 		}
 		for _, j := range jobs {
 			j.Level = level[id]
 		}
 		p.Jobs = append(p.Jobs, jobs...)
-		if len(p.Jobs) > lim.MaxJobs {
-			return nil, fmt.Errorf("plan has more than %d jobs", lim.MaxJobs)
+		if len(p.Jobs) > b.lim.MaxJobs {
+			p.Jobs = nil
+			return fmt.Errorf("plan has more than %d jobs", b.lim.MaxJobs)
 		}
 	}
-	return p, nil
+	return nil
 }
 
 // levels gives each job its depth in the needs graph and rejects cycles.
@@ -185,15 +215,27 @@ func orderByLevel(w *workflow.Workflow, level map[string]int) []string {
 
 // Expand plans one job: its matrix combinations, with every expression-valued
 // field resolved. It is the call to repeat for a Deferred job once the outputs
-// it waited for are in opt.Contexts["needs"].
-func Expand(w *workflow.Workflow, id string, opt Options) ([]*Job, error) {
-	return expand(w, id, opt, newBudget(opt))
+// it waited for are in contexts["needs"]. The contexts given are added to the
+// plan's own (the secrets one is never read), and the work is the plan's.
+func (p *Plan) Expand(id string, contexts map[string]any) (jobs []*Job, err error) {
+	defer guard(&err)
+	p.b.charge(len(p.opt.Contexts) + len(contexts) + 1)
+	opt := p.opt
+	merged := make(map[string]any, len(opt.Contexts)+len(contexts))
+	for k, v := range opt.Contexts {
+		merged[k] = v
+	}
+	for k, v := range contexts {
+		merged[k] = v
+	}
+	opt.Contexts = merged
+	return p.expand(id, opt)
 }
 
-// expand is Expand under a budget the caller owns: Build gives every job the
-// same one.
-func expand(w *workflow.Workflow, id string, opt Options, b *budget) (jobs []*Job, err error) {
+// expand plans one job under the plan's budget.
+func (p *Plan) expand(id string, opt Options) (jobs []*Job, err error) {
 	defer guard(&err)
+	w, b := p.w, p.b
 	src := w.Jobs[id]
 	if src == nil {
 		return nil, fmt.Errorf("unknown job %q", id)
@@ -207,7 +249,7 @@ func expand(w *workflow.Workflow, id string, opt Options, b *budget) (jobs []*Jo
 	failFast, maxParallel := true, 0
 	if src.Strategy != nil && src.Strategy.Matrix != nil {
 		m := src.Strategy.Matrix
-		def, err := evalMatrix(m, evalBase)
+		def, err := evalMatrix(m, evalBase, b)
 		if err != nil {
 			// outputs not known yet, only when the matrix READS them (parsed, not
 			// searched as text) and the plan has none
@@ -216,7 +258,7 @@ func expand(w *workflow.Workflow, id string, opt Options, b *budget) (jobs []*Jo
 			} else {
 				return nil, b.wrap(fmt.Sprintf("job %q: ", id), err)
 			}
-		} else if combos, err = def.expand(lim.MaxMatrix, b.charge); err != nil {
+		} else if combos, err = def.expand(lim.MaxMatrix, b); err != nil {
 			return nil, b.wrap(fmt.Sprintf("job %q: ", id), err)
 		}
 	}
@@ -242,7 +284,7 @@ func expand(w *workflow.Workflow, id string, opt Options, b *budget) (jobs []*Jo
 	}
 	if deferred {
 		return []*Job{{ID: id, Key: id, Name: b.mask(id), Needs: src.Needs, If: src.If, Index: 0, Total: 0,
-			FailFast: failFast, MaxParallel: maxParallel, TimeoutMinutes: 360, Deferred: true, Source: src}}, nil
+			FailFast: failFast, MaxParallel: maxParallel, TimeoutMinutes: 360, Deferred: true, Source: src, plan: p}}, nil
 	}
 	if len(combos) == 0 {
 		combos = []Combo{{}}
@@ -265,14 +307,17 @@ func expand(w *workflow.Workflow, id string, opt Options, b *budget) (jobs []*Jo
 		b.charge(needsCost)
 		j := &Job{
 			ID: id, Key: id, Needs: append([]string(nil), src.Needs...), If: src.If, Index: i, Total: len(combos),
-			FailFast: failFast, MaxParallel: maxParallel, RunsOnGroup: b.mask(src.RunsOnGroup), Source: src,
+			FailFast: failFast, MaxParallel: maxParallel, RunsOnGroup: b.mask(src.RunsOnGroup), Source: src, plan: p,
 		}
 		if len(c.Keys) > 0 {
 			j.Key = id + "/" + strconv.Itoa(i)
 			j.Matrix, _ = b.maskValue(c.Values).(map[string]any)
-			j.MatrixKeys = make([]string, len(c.Keys))
-			for k, key := range c.Keys {
-				j.MatrixKeys[k] = b.mask(key)
+			seen := make(map[string]bool, len(c.Keys))
+			for _, key := range c.Keys { // keys that mask alike are one key
+				if m := b.mask(key); !seen[m] {
+					seen[m] = true
+					j.MatrixKeys = append(j.MatrixKeys, m)
+				}
 			}
 		}
 		ev := func(s string) (any, error) { return b.eval(ctx, s) }
@@ -443,7 +488,22 @@ func (n needsStatus) Cancelled() bool {
 // job runs when every need succeeded; with one, success() is implied unless it
 // calls a status function. A skipped need is neither success nor failure, so
 // only always() and failure()-free-of-skip conditions can run past it.
-func (j *Job) ShouldRun(results map[string]Result, opt Options) (bool, error) {
+//
+// The condition is parsed and evaluated under the work budget of the plan
+// that made the job, together with everything else done about the workflow:
+// a Job that no plan made is refused, it has no budget to draw from. The
+// contexts given are added to the plan's own.
+func (j *Job) ShouldRun(results map[string]Result, contexts map[string]any) (ok bool, err error) {
+	defer func() {
+		if err != nil {
+			ok = false
+		}
+	}()
+	defer guard(&err)
+	if j.plan == nil {
+		return false, fmt.Errorf("job %q: not made by a plan: it has no work budget", j.ID)
+	}
+	b := j.plan.b
 	rs := make([]Result, len(j.Needs))
 	for i, n := range j.Needs {
 		r, ok := results[n]
@@ -452,15 +512,23 @@ func (j *Job) ShouldRun(results map[string]Result, opt Options) (bool, error) {
 		}
 		rs[i] = r
 	}
-	lim := opt.Limits.withDefaults()
-	env := &expr.Env{Contexts: opt.contexts(), Status: needsStatus{rs}, Limits: lim.Expr}
-	t, err := expr.ParseCondition(j.If, lim.Expr)
-	if err != nil {
-		return false, fmt.Errorf("job %q: if: %w", j.ID, err)
+	b.charge(len(j.Needs) + len(contexts) + len(j.plan.opt.Contexts) + 1)
+	ctx := j.plan.opt.contexts()
+	for k, v := range contexts {
+		if !strings.EqualFold(k, "secrets") {
+			ctx[k] = v
+		}
 	}
-	ok, err := t.EvalCondition(env)
+	t, err := b.condition(j.If)
 	if err != nil {
-		return false, fmt.Errorf("job %q: if: %w", j.ID, err)
+		return false, b.wrap(fmt.Sprintf("job %q: if: ", j.ID), err)
 	}
-	return ok, nil
+	env := b.env(ctx)
+	env.Status = needsStatus{rs}
+	res, err := t.EvalCondition(env)
+	b.settled()
+	if err != nil {
+		return false, b.wrap(fmt.Sprintf("job %q: if: ", j.ID), err)
+	}
+	return res, nil
 }

@@ -94,10 +94,17 @@ JSON and text marshalling, so a dump of a parsed workflow cannot print it
 event and in which order, and runs nothing.
 
 ```go
-ok, err := plan.Matches(w, plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed})
-p, err := plan.Build(w, plan.Options{Contexts: ctxs, Mask: []string{token}})
-fmt.Print(p) // one deterministic line per job instance
+pl := plan.New(w, plan.Options{Contexts: ctxs, Mask: []string{token}})
+ok, err := pl.Matches(plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed})
+err = pl.Resolve()  // or: p, err := plan.Build(w, opts), which is New + Resolve
+fmt.Print(pl) // one deterministic line per job instance
 ```
+
+- One `Plan` has ONE work budget (`Limits.MaxWork`, default 16M units). `New` is
+  the only constructor of it, and `Matches`, `Glob`, `Filter`, `Resolve`,
+  `Expand` and `Job.ShouldRun` are methods that all draw on it: asking again
+  never buys more work, and a spent budget answers `ErrBudget` with `ok=false`.
+  A job that no plan made has no budget and is refused by `ShouldRun`.
 
 - `Matches` applies `branches`, `tags`, `*-ignore`, `paths`, activity `types`
   (with GitHub's defaults for `pull_request`), `schedule` and
@@ -106,15 +113,18 @@ fmt.Print(p) // one deterministic line per job instance
 - `Glob` and `Filter` implement the GitHub filter syntax (`*`, `**`, `?`, `+`,
   `[...]`, `!` negation, last match wins). Matching is a linear dynamic
   program, not backtracking: a pattern of 500 stars over 4096 bytes answers at
-  once. Pattern 1024 bytes, subject 4096 bytes, 3000 changed files.
+  once. Pattern 1024 bytes, subject 4096 bytes, 3000 changed files. Each match
+  is charged to the plan's budget by what it does: the atoms of the pattern
+  (a class of N ranges weighs about N/2) times the cells of the subject.
 - `Build` expands each matrix (`include`, `exclude`, `fromJSON` for the whole
   matrix, an axis or the entries), orders jobs by `needs` (cycles are named,
   ties keep declaration order) and resolves `name`, `runs-on`, `fail-fast`,
   `max-parallel`, `timeout-minutes`. At most 256 combinations per job (checked
   before they are built, and again after `include`) and 4096 job instances.
   A matrix that reads `needs` outputs is returned `Deferred`; call `Expand`
-  again once they are known. `Job.ShouldRun` evaluates `if:` against the
-  results of the needed jobs, with an implied `success()`.
+  again once they are known. `Job.ShouldRun(results, contexts)` evaluates `if:`
+  against the results of the needed jobs, with an implied `success()`, on the
+  budget of the plan that made the job.
 - Secrets: the `secrets` context is never read, whatever is passed, and every
   evaluated string has the `Mask` values replaced by `***`. Errors name inputs
   and keys, never values (tested on the plan dump, its JSON and the errors).

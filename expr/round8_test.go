@@ -57,6 +57,7 @@ func TestRound8NaNTenantIsTheSharedTenant(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 		}
+		settle(t) // the last call may still be releasing its slot after Evaluate returned
 		slots.mu.Lock()
 		n := len(slots.m)
 		slots.mu.Unlock()

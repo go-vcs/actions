@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -169,7 +170,9 @@ func indexBoundaries(t *testing.T) {
 
 type errFiles struct{}
 
-func (errFiles) HashFiles([]string) (string, error) { return "", errors.New("secret-path /etc/shadow") }
+func (errFiles) HashFiles(context.Context, []string) (string, error) {
+	return "", errors.New("secret-path /etc/shadow")
+}
 
 func TestHashFilesRefusals(t *testing.T) { guarded(t, "hashFiles", func() { hashFilesRefusals(t) }) }
 

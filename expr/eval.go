@@ -2,7 +2,9 @@ package expr
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"math/bits"
@@ -10,14 +12,122 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // HashFiler computes hashFiles(patterns...). The library has no file
 // system; the caller supplies one (or none, and the call is an error).
+//
+// HashFiles MUST honour ctx: it is cancelled when the evaluation's time is
+// spent, and a call that ignores it keeps running after the evaluation has
+// given up on it (it is then "abandoned" until it returns).
+//
+// The limits are counted per Env.Tenant (Envs with no Tenant share one):
+// once a tenant has maxAbandoned (16) abandoned calls, its next hashFiles is
+// refused as saturated until some return; a tenant never has more than
+// maxTenantInflight (64) calls in flight, so never more than 64 abandoned
+// (calls admitted before any of them timed out can all be abandoned). Another
+// tenant is not affected by either cap, but a hard backstop of maxInflight (256)
+// calls in flight process-wide, over all tenants, bounds goroutines and memory,
+// and is shared: 4 tenants with 64 calls each exhaust it for every other one.
+// A Tenant that does not equal itself (NaN) or is uncomparable is the shared
+// tenant.
+// A slot is reserved before the call starts and released when it returns.
 type HashFiler interface {
-	HashFiles(patterns []string) (string, error)
+	HashFiles(ctx context.Context, patterns []string) (string, error)
 }
+
+const (
+	maxAbandoned      = 16 // per tenant: refuse new calls at this many abandoned ones
+	maxTenantInflight = 64 // per tenant: calls in flight, so abandoned, at most
+)
+
+// maxInflight is the process-wide hard cap; a variable only so that a test can
+// lower it.
+var maxInflight int32 = 256
+
+// inflight counts the reserved slots: calls started and not yet returned.
+// abandoned counts those among them that timed out and are still running.
+// Both are process-wide totals, kept under slots.mu with the per-tenant counts.
+var inflight, abandoned atomic.Int32
+
+// slots holds the per-tenant counts; an entry exists while any is non-zero.
+var slots struct {
+	mu sync.Mutex
+	m  map[any]*tenantSlots
+}
+
+type tenantSlots struct{ inflight, abandoned int32 }
+
+// tenantKey is the map key of an Env.Tenant: an uncomparable one is the shared
+// tenant (nil) rather than a panic.
+func tenantKey(t any) (k any) {
+	defer func() {
+		if recover() != nil {
+			k = nil
+		}
+	}()
+	if t != nil && reflect.TypeOf(t).Comparable() {
+		_ = map[any]struct{}{t: {}} // panics if a field of an interface is not hashable
+		if t != t {                 //nolint:gocritic // NaN: never equals itself, so its entry is never found or deleted
+			return nil
+		}
+		return t
+	}
+	return nil
+}
+
+// reserve takes a slot for tenant, or refuses with errSaturated.
+func reserve(key any) (*tenantSlots, error) {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	ts := slots.m[key]
+	if ts == nil {
+		ts = &tenantSlots{}
+	}
+	if ts.abandoned >= maxAbandoned || ts.inflight >= maxTenantInflight || inflight.Load() >= maxInflight {
+		return &tenantSlots{}, errSaturated // never nil: a caller that ignored the refusal must not crash
+	}
+	if slots.m == nil {
+		slots.m = map[any]*tenantSlots{}
+	}
+	slots.m[key] = ts
+	ts.inflight++
+	inflight.Add(1)
+	return ts, nil
+}
+
+// release gives the slot back; abandon marks a call, still running after its
+// cancellation, as abandoned (only the first time, and not after release).
+func release(key any, ts *tenantSlots, state *int) {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	if *state == 1 {
+		ts.abandoned--
+		abandoned.Add(-1)
+	}
+	*state = 2
+	ts.inflight--
+	inflight.Add(-1)
+	if ts.inflight == 0 && ts.abandoned == 0 {
+		delete(slots.m, key)
+	}
+}
+
+func abandon(ts *tenantSlots, state *int) {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	if *state == 0 {
+		*state = 1
+		ts.abandoned++
+		abandoned.Add(1)
+	}
+}
+
+// errSaturated is the refusal of a hashFiles call when every slot is taken.
+var errSaturated = errAt(-1, "hashFiles is saturated: too many calls in flight")
 
 // Status answers the status-check functions. always() needs no answer.
 type Status interface {
@@ -49,6 +159,10 @@ type Env struct {
 	Status   Status    // nil: success() is true, failure() and cancelled() false
 	Files    HashFiler // nil: hashFiles is an error
 	Limits   Limits
+	// Tenant names who is evaluating (a comparable value: an account, a
+	// repository). The limits on abandoned hashFiles calls are counted per
+	// Tenant, so one tenant's stalled filer cannot refuse another's calls.
+	Tenant any
 }
 
 // context finds a context by name, ASCII case-insensitively. The table is
@@ -103,6 +217,9 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 				return nil, false, err
 			}
 			if changed && out == nil {
+				if err := ev.charge(len(x)); err != nil { // the copy is charged before it is made
+					return nil, false, err
+				}
 				out = append([]any(nil), x...)
 			}
 			if out != nil {
@@ -121,6 +238,18 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 				return nil, false, err
 			}
 			if changed && out == nil {
+				// the copy hashes every key again: one unit an entry and the key
+				// bytes, charged before it is made
+				units := uint64(len(x))
+				for k2 := range x {
+					units += uint64(len(k2))
+				}
+				if units > uint64(math.MaxInt) {
+					units = uint64(math.MaxInt)
+				}
+				if err := ev.charge(int(units)); err != nil {
+					return nil, false, err
+				}
 				out = make(map[string]any, len(x))
 				for k2, e2 := range x {
 					out[k2] = e2
@@ -135,9 +264,24 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 		}
 		return v, false, nil
 	}
-	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Map {
-		if err := ev.charge(rv.Len()); err != nil { // before the conversion copies
-			return nil, false, err
+	// the value a pointer leads to is what norm will copy, so it is what is
+	// charged, through the same bound on hops
+	if rv, ok := deref(reflect.ValueOf(v)); ok {
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Map {
+			// the bytes norm will copy (Interface() copies every element by value,
+			// whatever its size), charged before the walk
+			if err := ev.charge(typedBytes(rv)); err != nil {
+				return nil, false, err
+			}
+			if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+				// hashing a key reads every byte of it: charged as it is walked,
+				// so a refusal comes before the walk has read what is not paid for
+				for it := rv.MapRange(); it.Next(); {
+					if err := ev.charge(it.Key().Len()); err != nil {
+						return nil, false, err
+					}
+				}
+			}
 		}
 	}
 	n := norm(v) // one level, of a typed value: its elements are visited below
@@ -149,16 +293,63 @@ func (ev *evaluator) deep(v any, depth int) (any, bool, error) {
 	return n, true, nil
 }
 
-// sorted returns a map's keys in order, charging what sorting them costs.
-func (ev *evaluator) sorted(m map[string]any) ([]string, error) {
-	size := 0
-	for k := range m {
-		size += len(k) + 1 // a comparison reads up to a whole key
+// typedBytes is what converting a typed slice, array or map to []any or
+// map[string]any copies: every element by value (and every key), in bytes (the
+// visit of each element costs one unit more, which covers the interface slot).
+// Saturating, never negative.
+func typedBytes(rv reflect.Value) int {
+	per := uint64(rv.Type().Elem().Size())
+	if rv.Kind() == reflect.Map {
+		per += uint64(rv.Type().Key().Size())
 	}
-	if err := ev.charge(size * (1 + bits.Len(uint(len(m))))); err != nil {
+	if per < ifaceSlot {
+		per = ifaceSlot // norm allocates one interface slot per element, whatever its type
+	}
+	return mulSat(uint64(rv.Len()), per)
+}
+
+// ifaceSlot is the size of an interface value, which norm allocates for every
+// element it converts (a struct{} element is zero host bytes, 16 here).
+const ifaceSlot = 16
+
+// mulSat is n*per clamped to the top of an int, never wrapped.
+func mulSat(n, per uint64) int {
+	hi, lo := bits.Mul64(n, per)
+	if hi != 0 || lo > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(lo)
+}
+
+// sorted returns a map's keys in order, charging what sorting them costs.
+func (ev *evaluator) sorted(m map[string]any) ([]string, error) { return ev.sortedPlus(m, 0) }
+
+// sortedPlus is sorted with extra units of work charged in the same charge,
+// BEFORE the keys are collected and sorted (the allocation it guards).
+func (ev *evaluator) sortedPlus(m map[string]any, extra int) ([]string, error) {
+	var size uint64
+	for k := range m {
+		size += uint64(len(k)) + 1 // a comparison reads up to a whole key
+	}
+	cost := uint64(sortCost(size, len(m))) + uint64(extra)
+	if cost > uint64(math.MaxInt) {
+		cost = uint64(math.MaxInt)
+	}
+	if err := ev.charge(int(cost)); err != nil {
 		return nil, err
 	}
 	return sortedKeys(m), nil
+}
+
+// sortCost is the work of sorting n keys of size bytes in all. Saturating: the
+// product is made in 64 bits (a size is far below 2^58) and clamped to what an
+// int holds, which on a 32-bit platform it can pass.
+func sortCost(size uint64, n int) int {
+	cost := size * uint64(1+bits.Len(uint(n)))
+	if cost > uint64(math.MaxInt) {
+		cost = uint64(math.MaxInt)
+	}
+	return int(cost)
 }
 
 // errBudget is the refusal of an evaluation that has done too much work. It
@@ -167,8 +358,11 @@ var errBudget = errAt(-1, "evaluation exceeds its work budget")
 
 // charge adds n units of work and refuses once the budget is spent.
 func (ev *evaluator) charge(n int) error {
+	if n < 0 || n > math.MaxInt-ev.work { // saturating: a sum never wraps
+		return errBudget
+	}
 	ev.work += n
-	if ev.work > ev.lim.MaxWork || ev.work < 0 {
+	if ev.work > ev.lim.MaxWork {
 		return errBudget
 	}
 	// the deadline, read at every 16th charge point
@@ -309,12 +503,16 @@ func (ev *evaluator) eval(n Node) (any, error) {
 			for _, e := range f {
 				switch y := norm(e).(type) {
 				case []any:
-					if err := ev.charge(len(y)); err != nil {
+					// 16 bytes an element, and the growth of out doubles them:
+					// charged as the bytes they are, 4 units an element
+					if err := ev.charge(4 * len(y)); err != nil {
 						return nil, err
 					}
 					out = append(out, y...)
 				case map[string]any:
-					ks, err := ev.sorted(y)
+					// the gather costs 4 units an element, charged WITH the sort in
+					// one charge (a one-entry map {"": x} sorts for 2 units only)
+					ks, err := ev.sortedPlus(y, 4*len(y))
 					if err != nil {
 						return nil, err
 					}
@@ -413,6 +611,9 @@ func compare(op string, l, r any) bool {
 // over its elements, anything else is null.
 func (ev *evaluator) property(recv any, name string) (any, error) {
 	if f, ok := recv.(filtered); ok { // each element is charged by its own lookup
+		if err := ev.charge(len(f)); err != nil { // the result's slots, before they are made
+			return nil, err
+		}
 		out := make(filtered, 0, len(f))
 		for _, e := range f {
 			v, err := ev.property(norm(e), name)
@@ -534,13 +735,80 @@ func (ev *evaluator) call(n callNode) (any, error) {
 			}
 			pats[i] = s
 		}
-		h, err := ev.env.Files.HashFiles(pats)
+		h, err := ev.hashFiles(pats)
+		if err == errDeadline || err == errBudget || err == errSaturated {
+			return nil, err
+		}
 		if err != nil {
 			return nil, errAt(n.pos, "hashFiles failed")
 		}
 		return h, nil
 	}
 	return nil, errAt(n.pos, "unknown function %q", n.name)
+}
+
+// since is the clock hashFiles reads; a test replaces it, because a coarse
+// clock (Windows) can read zero elapsed time after a one-nanosecond limit.
+var since = time.Since
+
+// hashFiles runs the caller's HashFiler under the evaluation's deadline: it
+// is the one call the evaluator cannot interrupt, so it runs on its own
+// goroutine and is abandoned (at most once per evaluation, which then ends)
+// when the time is spent. The call and its result are charged.
+func (ev *evaluator) hashFiles(pats []string) (string, error) {
+	if err := ev.charge(1 + len(pats)); err != nil {
+		return "", err
+	}
+	left := ev.lim.MaxTime - since(ev.start)
+	if left <= 0 {
+		return "", errDeadline
+	}
+	// Reserve the slot atomically BEFORE spawning: a check followed by an
+	// increment lets any number of concurrent calls pass the check.
+	key := tenantKey(ev.env.Tenant)
+	ts, err := reserve(key)
+	if err != nil {
+		return "", err
+	}
+	state := 0 // 0 running, 1 abandoned (counted), 2 returned; under slots.mu
+	type result struct {
+		h   string
+		err error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan result, 1) // buffered: an abandoned call can still finish
+	go func() {
+		// the slot is released only when the call has returned
+		defer release(key, ts, &state) // an abandoned call stops counting here
+		defer func() {                 // a panic on this goroutine would end the process
+			if recover() != nil {
+				ch <- result{"", errors.New("hashFiles panicked")}
+			}
+		}()
+		h, err := ev.env.Files.HashFiles(ctx, pats)
+		ch <- result{h, err}
+	}()
+	t := time.NewTimer(left)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return "", r.err
+		}
+		if err := ev.charge(len(r.h)); err != nil {
+			return "", err
+		}
+		return r.h, nil
+	case <-t.C:
+		cancel()
+		// The call is abandoned (still running after its cancellation): count
+		// it, until it returns. Admission refuses the tenant's new calls past
+		// maxAbandoned of these, and maxTenantInflight bounds them however many
+		// race here.
+		abandon(ts, &state)
+		return "", errDeadline
+	}
 }
 
 func (ev *evaluator) contains(search, item any) (any, error) {
@@ -678,8 +946,11 @@ func (ev *evaluator) toJSON(n callNode, v any) (any, error) {
 	// The output is written as the value is walked and the walk stops at the
 	// first byte over the bound, so the work is bounded by MaxResult whatever
 	// the value (shared sub-values included) looks like.
-	w := &jsonWriter{max: ev.lim.MaxResult}
+	w := &jsonWriter{max: ev.lim.MaxResult, keys: ev.sorted}
 	w.value(v, ev.lim.MaxJSONDepth*4, 0)
+	if w.err != nil {
+		return nil, w.err
+	}
 	if w.failed {
 		return nil, errAt(n.pos, "toJSON: value too large or not encodable")
 	}

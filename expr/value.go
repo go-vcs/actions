@@ -49,15 +49,11 @@ func norm(v any) any {
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Pointer, reflect.Interface:
-		// a chain of pointers is followed a bounded number of times: p = &p
-		// is a cycle, and null is its answer
-		for hops := 0; rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface; hops++ {
-			if hops >= maxHops || rv.IsNil() {
-				return nil
-			}
-			rv = rv.Elem()
+		t, ok := deref(rv)
+		if !ok {
+			return nil
 		}
-		return norm(rv.Interface())
+		return norm(t.Interface())
 	case reflect.Bool:
 		return rv.Bool()
 	case reflect.String:
@@ -86,6 +82,19 @@ func norm(v any) any {
 		return out
 	}
 	return nil
+}
+
+// deref follows pointers and interfaces to the value they hold, at most
+// maxHops in a row: p = &p is a cycle, and null (false) is its answer, as it
+// is for a nil pointer.
+func deref(rv reflect.Value) (reflect.Value, bool) {
+	for hops := 0; rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface; hops++ {
+		if hops >= maxHops || rv.IsNil() {
+			return rv, false
+		}
+		rv = rv.Elem()
+	}
+	return rv, true
 }
 
 // maxHops bounds the pointers norm follows in a row.

@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"context"
 	"errors"
 	"math"
 	"reflect"
@@ -127,7 +128,10 @@ func TestUnavailableContext(t *testing.T) {
 
 type fakeFiles struct{ got []string }
 
-func (f *fakeFiles) HashFiles(p []string) (string, error) { f.got = p; return "h", nil }
+func (f *fakeFiles) HashFiles(_ context.Context, p []string) (string, error) {
+	f.got = p
+	return "h", nil
+}
 
 func TestHashFilesAndStatus(t *testing.T) {
 	ff := &fakeFiles{}

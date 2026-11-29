@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"reflect"
@@ -10,7 +11,9 @@ import (
 
 type fileStub struct{}
 
-func (fileStub) HashFiles(p []string) (string, error) { return strings.Join(p, "|"), nil }
+func (fileStub) HashFiles(_ context.Context, p []string) (string, error) {
+	return strings.Join(p, "|"), nil
+}
 
 func sweepEnv(lim Limits) *Env {
 	return &Env{Limits: lim, Files: fileStub{}, Contexts: map[string]any{

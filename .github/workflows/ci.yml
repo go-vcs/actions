@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -38,6 +37,19 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "::error::these files are not gofmt-clean:"; echo "$unformatted"; exit 1
           fi
+      - run: go test -count=1 ./...
+
+  # A 32-bit int is where a sum or a product of sizes wraps: the work budget is
+  # tested there too (a linux/amd64 runner executes 386 binaries).
+  test-386:
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod, check-latest: true, cache: true }
+      - run: go vet ./...
       - run: go test -count=1 ./...
 
   # The data race detector needs cgo; the committed fuzz corpus runs with the

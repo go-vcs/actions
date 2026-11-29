@@ -1,0 +1,9 @@
+# expect: push=true pull_request=false
+# '**' crosses '/'; a later '!' pattern removes what an earlier one matched
+on:
+  push:
+    paths: ['a/**/f.txt']
+  pull_request:
+    paths: ['docs/**', '!docs/guide/**']
+jobs:
+  a: {runs-on: ubuntu-latest, steps: [{run: a}]}

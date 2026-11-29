@@ -1,0 +1,9 @@
+# expect: push=true pull_request=false
+# a class inside a star loop, and paths-ignore that ignores every file
+on:
+  push:
+    paths: ['**/[ab]/**/[ef].txt']
+  pull_request:
+    paths-ignore: ['**']
+jobs:
+  a: {runs-on: ubuntu-latest, steps: [{run: a}]}

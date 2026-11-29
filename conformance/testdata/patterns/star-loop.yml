@@ -1,0 +1,10 @@
+# expect: push=true pull_request=false
+# several stars in one pattern: the star loop. README.md has a ".m", and no
+# lower-case "x" after an "R" and an "M".
+on:
+  push:
+    paths: ['*.m*']
+  pull_request:
+    paths: ['*R*M*E*.x*', '*/*.md']
+jobs:
+  a: {runs-on: ubuntu-latest, steps: [{run: a}]}

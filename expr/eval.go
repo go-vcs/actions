@@ -21,17 +21,23 @@ import (
 //
 // HashFiles MUST honour ctx: it is cancelled when the evaluation's time is
 // spent, and a call that ignores it keeps running after the evaluation has
-// given up on it. At most maxAbandoned such calls may be in flight at once,
-// process-wide; past that, hashFiles is refused until some return.
+// given up on it. At most maxAbandoned HashFiles calls may be in flight at
+// once, process-wide (a slot is reserved before the call starts and released
+// when it returns), so at most that many can ever be abandoned; past that,
+// hashFiles is refused as saturated until some return.
 type HashFiler interface {
 	HashFiles(ctx context.Context, patterns []string) (string, error)
 }
 
-// maxAbandoned bounds the HashFiles calls still running after their
-// evaluation gave up on them.
+// maxAbandoned bounds the HashFiles calls in flight, hence the ones still
+// running after their evaluation gave up on them.
 const maxAbandoned = 16
 
-var abandoned atomic.Int32
+// inflight counts the reserved slots: calls started and not yet returned.
+var inflight atomic.Int32
+
+// errSaturated is the refusal of a hashFiles call when every slot is taken.
+var errSaturated = errAt(-1, "hashFiles is saturated: too many calls in flight")
 
 // Status answers the status-check functions. always() needs no answer.
 type Status interface {
@@ -562,7 +568,7 @@ func (ev *evaluator) call(n callNode) (any, error) {
 			pats[i] = s
 		}
 		h, err := ev.hashFiles(pats)
-		if err == errDeadline || err == errBudget {
+		if err == errDeadline || err == errBudget || err == errSaturated {
 			return nil, err
 		}
 		if err != nil {
@@ -589,25 +595,27 @@ func (ev *evaluator) hashFiles(pats []string) (string, error) {
 	if left <= 0 {
 		return "", errDeadline
 	}
-	if abandoned.Load() >= maxAbandoned {
-		return "", errBudget
+	// Reserve the slot atomically BEFORE spawning: a check followed by an
+	// increment lets any number of concurrent calls pass the check.
+	for {
+		n := inflight.Load()
+		if n >= maxAbandoned {
+			return "", errSaturated
+		}
+		if inflight.CompareAndSwap(n, n+1) {
+			break
+		}
 	}
 	type result struct {
 		h   string
 		err error
 	}
-	const running, done, gone = 0, 1, 2 // who owns the count of abandoned calls
-	var state atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ch := make(chan result, 1) // buffered: an abandoned call can still finish
 	go func() {
-		defer func() {
-			if state.CompareAndSwap(running, done) {
-				return
-			}
-			abandoned.Add(-1) // it was abandoned, and it has now returned
-		}()
+		// the slot is released only when the call has returned
+		defer inflight.Add(-1)
 		defer func() { // a panic on this goroutine would end the process
 			if recover() != nil {
 				ch <- result{"", errors.New("hashFiles panicked")}
@@ -628,9 +636,6 @@ func (ev *evaluator) hashFiles(pats []string) (string, error) {
 		}
 		return r.h, nil
 	case <-t.C:
-		if state.CompareAndSwap(running, gone) {
-			abandoned.Add(1)
-		}
 		cancel()
 		return "", errDeadline
 	}

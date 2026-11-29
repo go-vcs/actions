@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,10 +149,10 @@ func (ctxFiles) HashFiles(ctx context.Context, _ []string) (string, error) {
 // settle waits for the abandoned count to fall to zero.
 func settle(t *testing.T) {
 	t.Helper()
-	for i := 0; i < 500 && abandoned.Load() != 0; i++ {
+	for i := 0; i < 500 && inflight.Load() != 0; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if n := abandoned.Load(); n != 0 {
+	if n := inflight.Load(); n != 0 {
 		t.Fatalf("%d abandoned calls never returned", n)
 	}
 }
@@ -192,10 +193,10 @@ func TestRound4AbandonedCallsAreBounded(t *testing.T) {
 			t.Fatalf("evaluation %d: %v", i, err)
 		}
 	}
-	if n := abandoned.Load(); n != maxAbandoned {
+	if n := inflight.Load(); n != maxAbandoned {
 		t.Fatalf("%d abandoned, want %d", n, maxAbandoned)
 	}
-	if _, err := Evaluate("hashFiles('a')", env()); err == nil || !strings.Contains(err.Error(), "work budget") {
+	if _, err := Evaluate("hashFiles('a')", env()); err == nil || !strings.Contains(err.Error(), "saturated") {
 		t.Errorf("past the bound: %v", err)
 	}
 	close(release)
@@ -204,6 +205,35 @@ func TestRound4AbandonedCallsAreBounded(t *testing.T) {
 	if v, err := Evaluate("hashFiles('a')", quick); err != nil || v != "h" {
 		t.Errorf("after the calls returned: %v %v", v, err)
 	}
+}
+
+// The slot is reserved atomically: 200 concurrent evaluations with a stalling
+// filer leave at most maxAbandoned calls running (and as many goroutines).
+func TestRound4AbandonedCallsAreBoundedConcurrently(t *testing.T) {
+	settle(t)
+	release := make(chan struct{})
+	before := runtime.NumGoroutine()
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			env := &Env{Files: slowFiles{release}, Limits: Limits{MaxTime: 20 * time.Millisecond}}
+			Evaluate("hashFiles('a')", env)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := inflight.Load(); n > maxAbandoned {
+		t.Errorf("%d abandoned calls, bound %d", n, maxAbandoned)
+	}
+	if g := runtime.NumGoroutine(); g > before+maxAbandoned+2 {
+		t.Errorf("%d goroutines, %d before", g, before)
+	}
+	close(release)
+	settle(t)
 }
 
 // hashFiles is the one call the evaluator cannot interrupt: it runs under the

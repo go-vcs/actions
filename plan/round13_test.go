@@ -19,23 +19,27 @@ var r13Sink int
 func r13Ref() float64 {
 	s := strings.Repeat("a", 1<<16)
 	p := "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
-	best := time.Duration(1 << 62)
+	best := 1e18
 	for round := 0; round < 9; round++ {
+		// at least 20 ms a round: a Windows clock ticks in milliseconds
 		start := time.Now()
-		n := 0
-		for rep := 0; rep < 20; rep++ {
-			for i := 0; i < len(s); i++ {
-				if s[i] != p[i&63] {
-					n++
+		n, reps := 0, 0
+		for time.Since(start) < 20*time.Millisecond {
+			for rep := 0; rep < 4; rep++ {
+				for i := 0; i < len(s); i++ {
+					if s[i] != p[i&63] {
+						n++
+					}
 				}
 			}
+			reps += 4
 		}
 		r13Sink += n
-		if d := time.Since(start); d < best {
+		if d := float64(time.Since(start)) / float64(reps*len(s)); d < best {
 			best = d
 		}
 	}
-	return float64(best) / float64(20*len(s))
+	return best
 }
 
 // r13AnchorK bounds a unit against the reference loop: the star loop is 10 ref
@@ -76,6 +80,9 @@ func TestRound13UnitCostIsAnchored(t *testing.T) {
 // r13Calls runs n calls of one pattern against one name through the budget
 // path a filter takes, on a meter that cannot run out, and returns the ns per
 // charged unit, best of 7.
+// r13N calls last tens of ms: a Windows clock ticks in milliseconds.
+const r13N = 2000000
+
 func r13Calls(t *testing.T, p *Plan, pat, name string, n int) (nsUnit, nsCall float64, units int64) {
 	t.Helper()
 	best := time.Duration(1 << 62)
@@ -113,15 +120,15 @@ func TestRound13CallCostIsCharged(t *testing.T) {
 		{"class with a repetition", "[ab]?"},
 		{"short mask", "src/[a-c]*.go"},
 	} {
-		ns, call, units := r13Calls(t, p, c.pat, name, 20000)
-		t.Logf("%-24s %6.1f ns/call, %d units/call, %.2f ns/unit = %.1f ref bytes", c.what, call, units/20000, ns, ns/ref)
+		ns, call, units := r13Calls(t, p, c.pat, name, r13N)
+		t.Logf("%-24s %6.1f ns/call, %d units/call, %.2f ns/unit = %.1f ref bytes", c.what, call, units/r13N, ns, ns/ref)
 		if ns > r13AnchorK*ref {
 			t.Errorf("%s: %.2f ns per unit is %.1f reference bytes (bound %d): the call costs more than it is charged",
 				c.what, ns, ns/ref, r13AnchorK)
 		}
 		// the measured cost of a call is 12 ns, 4 to 5 units of the star loop
-		if units/20000 < 5 {
-			t.Errorf("%s: %d units per call, want at least 5", c.what, units/20000)
+		if units/r13N < 5 {
+			t.Errorf("%s: %d units per call, want at least 5", c.what, units/r13N)
 		}
 	}
 }

@@ -72,12 +72,17 @@ func r12NsPerUnit(t *testing.T, pat, name string) (float64, int64) {
 	}
 	best := time.Duration(1 << 62)
 	for round := 0; round < 7; round++ {
-		const reps = 30
+		// each round runs for at least 20 ms: the clock of a Windows runner
+		// ticks in milliseconds and a shorter round reads as 0
+		reps := 0
 		start := time.Now()
-		for i := 0; i < reps; i++ {
-			cp.match(name, 1<<40)
+		for time.Since(start) < 20*time.Millisecond {
+			for i := 0; i < 8; i++ {
+				cp.match(name, 1<<40)
+			}
+			reps += 8
 		}
-		if d := time.Since(start) / reps; d < best {
+		if d := time.Since(start) / time.Duration(reps); d < best {
 			best = d
 		}
 	}

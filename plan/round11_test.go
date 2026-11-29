@@ -411,6 +411,11 @@ func refCoxSteps(atoms []atom, s string) int64 {
 // compared, plus the iterations of the star loop, or weight x cells of the
 // table. A charge that is a fraction of it (the mutant of an undercharge) is
 // not equal; the load of the machine does not enter.
+//
+// This is a consistency check, NOT an oracle: refCoxSteps copies the loop and
+// counts the same iterations, so a unit that costs too much TIME passes it (a
+// class of 1021 ranges did, at 487 ns a unit). What a unit costs is asserted
+// by TestRound12UnitCostDoesNotDependOnThePattern, against the clock.
 func TestRound11ChargeIsExactlyTheWork(t *testing.T) {
 	for _, c := range []struct {
 		pat, name string
@@ -457,7 +462,8 @@ func TestRound11ChargeIsExactlyTheWork(t *testing.T) {
 		// then exactly the units of each match
 		b := tb()
 		m, stop := newMeter(b.ctx, 1<<20)
-		bb := b.withMeter(m)
+		bb, done := b.withMeter(m)
+		defer done()
 		for i := 0; i < 3; i++ {
 			if _, err := bb.glob(c.pat, c.name); err != nil {
 				t.Fatal(err)
@@ -521,7 +527,8 @@ func TestRound11LimitsAreExact(t *testing.T) {
 	plain := b.gleft()
 	m, stop := newMeter(b.ctx, 100)
 	defer stop()
-	bb := b.withMeter(m)
+	bb, done := b.withMeter(m)
+	defer done()
 	if bb.gleft() != m.left() || bb.gleft() == plain {
 		t.Errorf("gleft with a meter %d (meter %d, plan %d)", bb.gleft(), m.left(), plain)
 	}

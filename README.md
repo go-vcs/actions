@@ -95,14 +95,19 @@ event and in which order, and runs nothing.
 
 ```go
 pl := plan.New(w, plan.Options{Contexts: ctxs, Mask: []string{token}})
-ok, err := pl.Matches(plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed})
+ev := plan.Event{Name: "push", Ref: "refs/heads/main", Files: changed}
+m := plan.NewEventMeter(ev, pl) // ONE meter per event, whatever the number of workflows
+defer m.Close()
+ok, err := pl.MatchesIn(m, ev)
 err = pl.Resolve()  // or: p, err := plan.Build(w, opts), which is New + Resolve
 fmt.Print(pl) // one deterministic line per job instance
 ```
 
 - One `Plan` has ONE work budget (`Limits.MaxWork`, default 16M units). `New` is
   the only constructor of it, and `Matches`, `Glob`, `Filter`, `Resolve`,
-  `Expand` and `Job.ShouldRun` are methods that all draw on it: asking again
+  `Expand` and `Job.ShouldRun` are methods that all draw on it (the event matches,
+  `MatchesIn`, `GlobIn` and `FilterIn`, take the `EventMeter` of the event
+  instead: no match can be made without one): asking again
   never buys more work, and a spent budget answers `ErrBudget` with `ok=false`.
   A job that no plan made has no budget and is refused by `ShouldRun`.
 
@@ -114,7 +119,10 @@ fmt.Print(pl) // one deterministic line per job instance
   `[...]`, `!` negation, last match wins). Matching never backtracks without
   bound: a literal prefix and suffix reject first, a middle with one kind of
   star runs Cox's single-restart star loop, and a middle with repetitions (or
-  both star kinds) a linear table. Pattern 1024 bytes, subject 4096 bytes.
+  both star kinds) a linear table. A `[...]` class is compiled to a 256-bit set
+  when the pattern is parsed, so a byte is one lookup however many ranges the
+  class has and a unit is the same time everywhere. Pattern 1024 bytes, subject
+  4096 bytes.
   The work of an EVENT is metered once, whatever the number of workflows
   (`NewEventMeter`, `Plan.MatchesIn`): `1 MiB + 256 units a byte` of event and
   workflow, at most 2^28 units (about half a second of one core). A match is

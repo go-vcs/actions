@@ -33,21 +33,13 @@ var defaultTypes = map[string][]string{
 	"pull_request_target": {"opened", "synchronize", "reopened"},
 }
 
-// Matches reports whether the event triggers the workflow of the plan, with a
-// meter of its own for this one workflow. A caller that matches one event
-// against several workflows creates ONE EventMeter and calls MatchesIn, so that
-// the event, not each workflow, is what the work is counted for. A refusal is
-// never a match: the result is false whenever the error is not nil.
-func (p *Plan) Matches(ev Event) (ok bool, err error) {
-	m := NewEventMeter(ev, p)
-	defer m.Close()
-	return p.MatchesIn(m, ev)
-}
-
-// MatchesIn is Matches under the meter of the event: the filters of every
-// workflow matched through the same EventMeter draw from the same units and
-// stop at the same deadline. Exhausting it is an error, which a caller reads
-// as run-or-fail, never as no match.
+// MatchesIn reports whether the event triggers the workflow of the plan, under
+// the meter of the event (NewEventMeter): the filters of every workflow matched
+// through the same EventMeter draw from the same units and stop at the same
+// deadline, so what a push costs does not grow with the number of workflows.
+// There is no spelling of a match without a meter: GlobIn and FilterIn take
+// one too. Exhausting it is an error, which a caller reads as run-or-fail, never
+// as no match: the result is false whenever the error is not nil.
 func (p *Plan) MatchesIn(m *EventMeter, ev Event) (ok bool, err error) {
 	defer func() {
 		if err != nil {
@@ -58,7 +50,9 @@ func (p *Plan) MatchesIn(m *EventMeter, ev Event) (ok bool, err error) {
 	b, cancel := p.b.view()
 	defer cancel()
 	b.alive()
-	return p.matches(b.withMeter(m.m), ev)
+	bb, done := b.withMeter(m.m)
+	defer done()
+	return p.matches(bb, ev)
 }
 
 // MaxEventBytes bounds the event payload a filter reads: the bytes of the
@@ -186,15 +180,15 @@ func must(ok bool, err error) bool {
 // paths-ignore, at least one changed file must escape every pattern. An empty
 // (but known) file list matches neither.
 //
-// GitHub documents that a diff of more than 3,000 files is cut at 3,000 and
-// that the workflow then does not run if what the filter matches is not in the
-// first 3,000 (workflow-syntax, on.<push|pull_request>.paths). Skipping on a
-// list we were handed whole would be a silent skip, so above MaxFiles the
-// filter is taken as matched, without being matched: the workflow runs.
+// GitHub documents that for a diff of more than 3,000 files only the first
+// 3,000 are read, and that the workflow "may not run" when what the filter
+// matches is not among them (workflow-syntax, on.<push|pull_request>.paths).
+// "May not" is not "does not": we were handed the whole list, and skipping on
+// it would be a silent skip that GitHub itself does not promise. So above
+// MaxFiles the filter is taken as matched, without being matched: the workflow
+// runs. Every name and every pattern is validated first, so a list that is an
+// error at 3000 files is the same error at 3001.
 func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
-	if len(files) > MaxFiles {
-		return true, nil
-	}
 	// every name is checked before any is matched, so the answer does not depend
 	// on the order of the changed files: [match, long] and [long, match] are both
 	// an error, which a caller reads as "run or fail", never as "no match"
@@ -205,6 +199,9 @@ func pathsMatch(b *budget, cfg *workflow.Event, files []string) (bool, error) {
 	}
 	must(true, b.prepare(cfg.Paths, true))
 	must(true, b.prepare(cfg.PathsIgnore, false))
+	if len(files) > MaxFiles {
+		return true, nil
+	}
 	for _, f := range files {
 		if len(cfg.Paths) > 0 {
 			if must(b.filter(cfg.Paths, f)) {

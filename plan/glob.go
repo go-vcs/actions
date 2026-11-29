@@ -21,20 +21,44 @@ const (
 )
 
 type atom struct {
-	kind byte   // 'l' literal, 'c' class, '*' any run without '/', 'S' any run (**)
-	lit  byte   // 'l'
-	set  []byte // 'c': pairs lo,hi
-	neg  bool   // 'c'
-	rep  byte   // 0 exactly one, '?' zero or one, '+' one or more
+	kind byte      // 'l' literal, 'c' class, '*' any run without '/', 'S' any run (**)
+	lit  byte      // 'l'
+	set  []byte    // 'c': pairs lo,hi, as written
+	neg  bool      // 'c'
+	rep  byte      // 0 exactly one, '?' zero or one, '+' one or more
+	bits [4]uint64 // 'c': the bytes the class accepts, negation applied
 }
 
-// weight is what one cell of the match table costs for this atom: a class
-// tests the byte against every one of its ranges.
-func (a atom) weight() int {
-	if a.kind == 'c' {
-		return 1 + len(a.set)/2
+// weight is what one cell of the match table costs for this atom: one byte
+// test. A class is compiled to a 256-bit set when the pattern is parsed, so
+// testing a byte is a single lookup however many ranges it was written with.
+func (a atom) weight() int { return 1 }
+
+// classBits builds the 256-bit set of the ranges (lo,hi pairs). Each range is
+// four word operations, so the build costs the source bytes of the class.
+func classBits(set []byte, neg bool) (b [4]uint64) {
+	for i := 0; i+1 < len(set); i += 2 {
+		lo, hi := int(set[i]), int(set[i+1])
+		for w := 0; w < 4; w++ {
+			l, h := max(lo, w*64), min(hi, w*64+63)
+			if l > h {
+				continue
+			}
+			// bits l-64w .. h-64w
+			n := uint(h - l + 1)
+			var mask uint64 = ^uint64(0)
+			if n < 64 {
+				mask = (uint64(1) << n) - 1
+			}
+			b[w] |= mask << uint(l-w*64)
+		}
 	}
-	return 1
+	if neg {
+		for w := range b {
+			b[w] = ^b[w]
+		}
+	}
+	return b
 }
 
 func (a atom) matches(c byte) bool {
@@ -42,13 +66,7 @@ func (a atom) matches(c byte) bool {
 	case 'l':
 		return c == a.lit
 	case 'c':
-		in := false
-		for i := 0; i < len(a.set); i += 2 {
-			if c >= a.set[i] && c <= a.set[i+1] {
-				in = true
-			}
-		}
-		return in != a.neg
+		return a.bits[c>>6]>>(c&63)&1 != 0
 	}
 	return false
 }
@@ -95,6 +113,7 @@ func compileGlob(p string) ([]atom, error) {
 				}
 				a.set = append(a.set, lo, hi)
 			}
+			a.bits = classBits(a.set, a.neg)
 			out = append(out, a)
 			i += 1 + end
 		case c == '\\' && i+1 < len(p):
@@ -310,8 +329,9 @@ func tableMatch(atoms []atom, s string) bool {
 // Glob reports whether s matches the pattern, with the GitHub filter syntax:
 // * any run of characters except '/', ** any run, ? zero or one of the
 // preceding character, + one or more of it, [a-z] a class, \ an escape. The
-// work is charged to a meter sized from the call's own input.
-func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
+// work is charged to the meter of the event (NewEventMeter): there is no
+// spelling of a match that carries a meter of its own.
+func (p *Plan) GlobIn(m *EventMeter, pattern, s string) (ok bool, err error) {
 	defer func() {
 		if err != nil {
 			ok = false
@@ -320,16 +340,16 @@ func (p *Plan) Glob(pattern, s string) (ok bool, err error) {
 	defer guard(&err)
 	b, cancel := p.b.view()
 	defer cancel()
-	mt, stop := newMeter(b.ctx, int64(len(pattern)+len(s)))
-	defer stop()
-	return b.withMeter(mt).glob(pattern, s)
+	bb, done := b.withMeter(m.m)
+	defer done()
+	return bb.glob(pattern, s)
 }
 
 // Filter applies an ordered pattern list to s: a pattern starting with '!'
 // removes a previous match, a plain one adds it; the last pattern that
 // matches decides. A list of only negations is an error (nothing could ever
 // match), as on GitHub.
-func (p *Plan) Filter(patterns []string, s string) (ok bool, err error) {
+func (p *Plan) FilterIn(m *EventMeter, patterns []string, s string) (ok bool, err error) {
 	defer func() {
 		if err != nil {
 			ok = false
@@ -338,13 +358,9 @@ func (p *Plan) Filter(patterns []string, s string) (ok bool, err error) {
 	defer guard(&err)
 	b, cancel := p.b.view()
 	defer cancel()
-	n := int64(len(s))
-	for _, q := range patterns {
-		n += int64(len(q))
-	}
-	mt, stop := newMeter(b.ctx, n)
-	defer stop()
-	return b.withMeter(mt).filter(patterns, s)
+	bb, done := b.withMeter(m.m)
+	defer done()
+	return bb.filter(patterns, s)
 }
 
 // The meter of an EVENT. It is created once for the event (NewEventMeter) and
@@ -442,11 +458,18 @@ func (e *EventMeter) Limit() int64 { return e.m.limit }
 
 // withMeter is the budget of a filter call: the plan's caches and counters,
 // and the event's meter for the work of the filter.
-func (b *budget) withMeter(m *meter) *budget {
+//
+// Its deadline is the EARLIER of the plan's own (its context and Timeout, which
+// the call's view already holds) and the event's: the plan's context is kept,
+// not replaced by the one of the first plan the meter was made for. done must
+// be called when the call returns.
+func (b *budget) withMeter(m *meter) (*budget, func()) {
+	ctx, cancel := context.WithCancel(b.ctx)
+	release := context.AfterFunc(m.ctx, cancel)
 	v := *b
 	v.fm = m
-	v.ctx = m.ctx
-	return &v
+	v.ctx = ctx
+	return &v, func() { release(); cancel() }
 }
 
 // cpatOf is the compiled form of pattern, compiled once per plan; the compile
@@ -484,6 +507,11 @@ func (b *budget) gcharge(n int64) {
 		panic(stop{err})
 	}
 	b.total.Add(n)
+	if n >= bigCharge {
+		b.alive()
+	} else {
+		b.tick()
+	}
 }
 
 func (b *budget) gleft() int64 {

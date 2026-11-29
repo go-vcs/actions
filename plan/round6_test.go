@@ -149,8 +149,8 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 	skipTiming(t)
 	skipBig(t)
 	class := "[" + strings.Repeat("abcdefghij", 10) + "]" // 100 ranges
-	if got := (atom{kind: 'c', set: make([]byte, 200)}).weight(); got != 101 {
-		t.Errorf("a class of 100 ranges weighs %d", got)
+	if got := (atom{kind: 'c', set: make([]byte, 200)}).weight(); got != 1 {
+		t.Errorf("a class of 100 ranges weighs %d: a compiled class is one lookup", got)
 	}
 	pat := strings.Repeat(class+"+", 9) + "[z]+" // no name of 'a's matches
 	w := parse(t, "on:\n  push:\n    paths: ['"+pat+"']\njobs:\n  a: {runs-on: x, steps: [{run: a}]}\n")
@@ -159,23 +159,28 @@ func TestRound6ClassAtomsAreChargedByRanges(t *testing.T) {
 		files[i] = strings.Repeat("a", MaxSubject)
 	}
 	p := New(w, Options{})
-	// a class under a repetition is matched by the table, nine rows of 101
-	// tests a byte: 909 units a byte is far over the 256 an event is given, so
-	// the push is refused with an error, quickly, never matched in full
+	// a class under a repetition is matched by the table: ten rows of one lookup
+	// a byte, however many ranges the class was written with. 100 names of 4 KB
+	// are 4M units, under what the event is given, and are decided in full
 	within(t, 30*time.Second, "100 class matches", func() {
 		ok, err := p.Matches(Event{Name: "push", Ref: "refs/heads/main", Files: files})
-		if ok || !errors.Is(err, ErrBudget) {
-			t.Errorf("%v %v, want false and a budget error", ok, err)
+		if ok || err != nil {
+			t.Errorf("%v %v, want false and no error", ok, err)
 		}
 	})
-	// the charge is the work: one match is weight * cells
-	b := tb()
-	before := b.c.used
-	if _, err := b.glob(class+"+", strings.Repeat("a", 1000)); err != nil {
-		t.Fatal(err)
+	// the charge is the work: one match is atoms * cells, and a class of 100
+	// ranges costs what a class of one does
+	cost := func(c string) int {
+		b := tb()
+		before := b.c.used
+		if _, err := b.glob(strings.Repeat(c+"+", 9)+"[z]+", strings.Repeat("a", 1000)); err != nil {
+			t.Fatal(err)
+		}
+		return b.c.used - before
 	}
-	if got, want := b.c.used-before, (len(class)+2)+101*1001; got < want {
-		t.Errorf("a class match was charged %d, want at least %d", got, want)
+	wide, narrow := cost(class), cost("[a]")
+	if want := 10 * 1001; wide < want || wide-narrow != len(class)*9-len("[a]")*9 {
+		t.Errorf("a wide class match was charged %d, a narrow one %d: the difference must be the source bytes only (want at least %d)", wide, narrow, want)
 	}
 }
 

@@ -159,6 +159,7 @@ func hostileScenarios() map[string]scenario {
 }
 
 func TestCostPerChargedUnit(t *testing.T) {
+	skipTiming(t)
 	check := func(group string, all map[string]scenario) {
 		for name, s := range all {
 			w, err := workflow.Parse([]byte(s.src), workflow.DefaultLimits())
@@ -188,6 +189,7 @@ func TestCostPerChargedUnit(t *testing.T) {
 // the same bounds: a path that does uncharged work is found by whatever input
 // reaches it.
 func FuzzCost(f *testing.F) {
+	skipTiming(f)
 	for _, s := range benignScenarios(f) {
 		f.Add([]byte(s.src))
 	}

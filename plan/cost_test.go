@@ -33,7 +33,7 @@ const (
 	// per unit IS the ratio of work done to work charged. Measured worst: see
 	// TestCostPerChargedUnit -v; the bound is about 4x that.
 	bulkUnits     = 1 << 20
-	nsPerUnitBulk = 8 // measured worst 2.3 (long mask), 0.8 (double star), 0.4 (class atoms)
+	nsPerUnitBulk = 20 // measured worst 2.3 locally and 9.0 (star loop) on a CI runner; an uncharged loop costs hundreds
 )
 
 type planCost struct {

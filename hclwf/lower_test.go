@@ -196,6 +196,10 @@ func TestExpressionsInPositions(t *testing.T) {
 	if m := modelOf(t, `env = { A = "v-${github.run_id}-x", B = github.ref }`); m.Env["A"] != "v-${{ github.run_id }}-x" || m.Env["B"] != "${{ github.ref }}" {
 		t.Fatalf("env = %#v", m.Env)
 	}
+	// an interpolated literal that is not a string is still an expression
+	if m := modelOf(t, `env = { A = "n${1}", B = "${null}z", C = "${true}" }`); m.Env["A"] != "n${{ 1 }}" || m.Env["B"] != "${{ null }}z" || m.Env["C"] != "${{ true }}" {
+		t.Fatalf("env = %#v", m.Env)
+	}
 	// a shell ${ stays literal text
 	if m := modelOf(t, `env = { A = "echo $${HOME} ${github.ref}" }`); m.Env["A"] != "echo ${HOME} ${{ github.ref }}" {
 		t.Fatalf("env = %#v", m.Env)
@@ -264,4 +268,22 @@ func TestInternalNodesAreRefused(t *testing.T) {
 		}
 	}()
 	b.exprText(e)
+}
+
+// TestLiteralStringGuard: a template part that is not a string literal (a
+// number, a null, an expression) is not literal text, on both sides of the guard.
+func TestLiteralStringGuard(t *testing.T) {
+	for src, want := range map[string]bool{`"a${1}"`: false, `"a${null}b"`: false, `"a${x}"`: false, `"abc"`: true, `""`: true} {
+		e, diags := hclsyntax.ParseExpression([]byte(src), "t", hcl.InitialPos)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		tpl, ok := e.(*hclsyntax.TemplateExpr)
+		if !ok {
+			t.Fatalf("%s is %T", src, e)
+		}
+		if _, got := literalString(tpl); got != want {
+			t.Fatalf("%s: literal = %v, want %v", src, got, want)
+		}
+	}
 }

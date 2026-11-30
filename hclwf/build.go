@@ -386,14 +386,6 @@ func (b *builder) scalar(e hclsyntax.Expression) (*yaml.Node, error) {
 	switch e := e.(type) {
 	case *hclsyntax.LiteralValueExpr:
 		return b.literal(e), nil
-	case *hclsyntax.TemplateExpr:
-		if s, ok := literalString(e); ok {
-			if strings.Contains(s, "${{") {
-				return nil, b.errAt(e.Range(), "a literal \"${{\" would be read as an expression by the workflow model; write the expression natively")
-			}
-			b.must(len(s))
-			return str(s, e.Range()), nil
-		}
 	case *hclsyntax.UnaryOpExpr:
 		if e.Op == hclsyntax.OpNegate {
 			if l, ok := e.Val.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type() == cty.Number && !l.Val.IsNull() {

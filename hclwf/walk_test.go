@@ -33,6 +33,7 @@ func refused(t *testing.T, src string) {
 		"(a) =":       "object key",
 		"a${b}":       "object key",
 		"[[matrix.x]": "not supported",
+		"$${{ v }}":   "would be read as an expression",
 	} {
 		if strings.Contains(src, marker) && !strings.Contains(err.Error(), want) {
 			t.Fatalf("a document with %q is refused with %q, want a message with %q", marker, err, want)
@@ -139,6 +140,12 @@ func TestEveryPositionRefuses(t *testing.T) {
 		"strategy nested":    inWorkflow(`strategy { matrix = [[matrix.x]] }`),
 		"strategy fail_fast": inWorkflow(`strategy { fail_fast = matrix.x }`),
 		// step
+		"cron item ${{":      wf(`on "schedule" { cron = ["$${{ v }}"] }`),
+		"list item ${{":      wf(`on "workflow_dispatch" { input "i" { options = ["a", "$${{ v }}"] } }`),
+		"map value ${{":      inWorkflow(`env = { A = "$${{ v }}" }`),
+		"matrix value ${{":   inWorkflow(`strategy { matrix = { os = ["a"], x = ["$${{ v }}"] } }`),
+		"matrix nested ${{":  inWorkflow(`strategy { matrix = { x = { y = "$${{ v }}" } } }`),
+		"template ${{ mixed": inWorkflow(`step { run = "$${{ v }} ${github.ref}" }`),
 		"step labels":        inWorkflow(`step "a" "b" { run = "x" }`),
 		"step label ${{":     inWorkflow(`step "$${{ x }}" { run = "x" }`),
 		"step nonlit":        inWorkflow(`step { run = matrix.x }`),

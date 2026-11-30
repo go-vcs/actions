@@ -12,7 +12,9 @@ func TestReadmeExampleParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, ok := strings.Cut(string(b), "```hcl\n")
+	// a Windows checkout may have turned the line ends into CR LF
+	text := strings.ReplaceAll(string(b), "\r\n", "\n")
+	_, rest, ok := strings.Cut(text, "```hcl\n")
 	if !ok {
 		t.Fatal("the README has no hcl example")
 	}

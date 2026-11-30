@@ -1,0 +1,89 @@
+name: ci
+run-name: build
+on:
+  push:
+    branches: [main, "release/**"]
+    tags-ignore: ["v*"]
+  pull_request:
+    types: [opened, synchronize]
+    paths: ["**.go"]
+  workflow_dispatch:
+    inputs:
+      level:
+        description: log level
+        required: true
+        default: info
+        type: choice
+        options: [info, debug]
+  schedule:
+    - cron: "0 3 * * 1"
+env:
+  GOFLAGS: -mod=mod
+  VERSION: 1.10
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: ci
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+    working-directory: src
+jobs:
+  build:
+    name: Build
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 30
+    continue-on-error: false
+    environment: prod
+    permissions: read-all
+    container:
+      image: golang:1.27
+      credentials:
+        username: bot
+        password: s3cret
+      env: {A: b}
+      ports: [80, "8080:80"]
+      volumes: [/a:/b]
+      options: --cpus 1
+    services:
+      db:
+        image: postgres
+        ports: [5432]
+    outputs:
+      v: x
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [linux, macos]
+        go: [1.26, 1.27]
+        include:
+          - os: windows
+            go: 1.27
+        exclude:
+          - os: macos
+            go: 1.26
+    steps:
+      - id: checkout
+        name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test
+        run: |
+          go test ./... && echo ${HOME}
+          echo "%{x}"
+        shell: bash
+        working-directory: sub
+        env:
+          X: "1"
+        timeout-minutes: 5
+        continue-on-error: true
+  deploy:
+    needs: [build]
+    uses: org/repo/.github/workflows/d.yml@main
+    with:
+      env: prod
+    secrets: inherit

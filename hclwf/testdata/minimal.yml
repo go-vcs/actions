@@ -1,0 +1,12 @@
+name: min
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+  b:
+    needs: a
+    runs-on: [x]
+    steps:
+      - uses: actions/checkout@v4

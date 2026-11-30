@@ -72,6 +72,7 @@ jobs:
       - run: go test ./expr -fuzz '^FuzzTyped$' -fuzztime 15s
       - run: go test ./expr -fuzz '^FuzzEvalCondition$' -fuzztime 15s
       - run: go test ./expr -fuzz '^FuzzTemplate$' -fuzztime 15s
+      - run: go test ./hclwf -fuzz '^FuzzParse$' -fuzztime 15s
       - run: go test ./plan -fuzz '^FuzzGlob$' -fuzztime 15s
       - run: go test ./plan -fuzz '^FuzzBuild$' -fuzztime 15s
 

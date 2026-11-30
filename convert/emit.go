@@ -6,16 +6,20 @@ import (
 	"strings"
 
 	"github.com/go-vcs/actions/expr"
+	"github.com/go-vcs/actions/hclwf"
 	"gopkg.in/yaml.v3"
 )
 
 // Bounds on the emitter, behind the bounds the YAML parser already applies: an
 // alias can make one node many, so the walk counts what it visits and what it
 // writes.
-const (
-	maxSteps = 1 << 20
-	maxOut   = 16 << 20
-)
+//
+// The output is bounded by what the reader of it accepts: verify hands it to
+// hclwf, which refuses a text over its own MaxBytes, so the emitter stops
+// writing there instead of building up to 16 MiB first.
+const maxSteps = 1 << 20
+
+var maxOut = hclwf.DefaultLimits().MaxBytes
 
 // Error is a conversion refusal. Its text names a position and a key, never a
 // value of the document.

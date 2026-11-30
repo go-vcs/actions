@@ -59,6 +59,18 @@ In HCL an expression is written as HCL (`github.ref == "refs/heads/main"`,
 `"${matrix.go}"` inside a string), not between `${{ }}`. Attribute names use
 underscores for the dashes of the YAML keys (`runs_on`, `timeout_minutes`).
 
+The HCL read is an **allow-list**: before `hclsyntax` parses anything, the
+tokens are checked, and only this subset is read. Names, numbers, strings with
+`${ }` interpolation, `.name`, `[key]` and `.*` steps, `!`, a minus before a
+number, the comparisons `== != < <= > >=`, `&&`, `||`, parentheses, function
+calls, lists and objects, and a heredoc as a whole attribute value. Refused,
+with the line and never the text: arithmetic, `?:`, `for` expressions, `[*]`,
+`%{ }` directives, `=>`, `...`, `::`, chains of unary operators, strings or
+blocks nested deeper than 4 or 6, a heredoc inside another construct, more
+than 32768 tokens, and anything else. An expression is lowered to the nodes of
+the `expr` evaluator, not to text, and is accepted only if the text printed
+for it reads back as the same tree.
+
 ```
 go run github.com/go-vcs/actions/cmd/wfconvert [-o ci.hcl [--force]] [ci.yml]
 ```

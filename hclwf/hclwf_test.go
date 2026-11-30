@@ -80,6 +80,26 @@ func TestEqualsYAMLModel(t *testing.T) {
 	}
 }
 
+// TestCRLFReadsAsLF: a file checked out with CRLF line breaks is the same
+// workflow, as it is for the YAML parser (this failed on Windows in CI).
+func TestCRLFReadsAsLF(t *testing.T) {
+	lf := read(t, "full.hcl")
+	crlf := []byte(strings.ReplaceAll(string(lf), "\n", "\r\n"))
+	a, err := Parse(lf, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Parse(crlf, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strip(reflect.ValueOf(a))
+	strip(reflect.ValueOf(b))
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("models differ\nlf:   %#v\ncrlf: %#v", a, b)
+	}
+}
+
 func TestShellEscapesAreLiteral(t *testing.T) {
 	w, err := Parse(read(t, "full.hcl"), Limits{})
 	if err != nil {

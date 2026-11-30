@@ -14,6 +14,7 @@
 package hclwf
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 	"unicode/utf8"
@@ -104,6 +105,9 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	if len(data) > lim.MaxBytes {
 		return nil, bud, newError(0, 0, fmt.Sprintf("document larger than %d bytes", lim.MaxBytes))
 	}
+	// YAML reads a CRLF line break as one LF; so does this, or a heredoc of a
+	// file checked out on Windows would hold a "\r" the YAML model does not
+	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	if pos, deep := tooDeep(data, lim.MaxNesting); deep {
 		return nil, bud, newError(lineOf(data, pos), 0, fmt.Sprintf("nested deeper than %d", lim.MaxNesting))
 	}

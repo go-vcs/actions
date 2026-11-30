@@ -21,6 +21,7 @@ import (
 //	    concurrency { group cancel_in_progress }   defaults { shell working_directory }
 //	    job "<id>" { name runs_on needs if env outputs timeout_minutes
 //	                 continue_on_error environment uses with secrets permissions
+//	        environment { name url }   (or the attribute: environment = "name")
 //	        strategy { matrix fail_fast max_parallel }
 //	        container { image env ports volumes options   credentials { username password } }
 //	        service "<name>" { ...like container }
@@ -300,7 +301,20 @@ func (b *builder) jobBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 			"strategy": (*builder).strategyBlock, "step": (*builder).stepBlock,
 			"container": (*builder).containerBlock, "service": (*builder).serviceBlock,
 			"concurrency": (*builder).concurrencyBlock, "defaults": (*builder).defaultsBlock,
+			"environment": (*builder).environmentBlock,
 		})
+}
+
+// environmentBlock is the long form of environment, { name, url }; the short
+// form is the environment attribute, a name.
+func (b *builder) environmentBlock(blk *hclsyntax.Block, out *yaml.Node) error {
+	if err := labels(b, blk, 0); err != nil {
+		return err
+	}
+	m := mapping(blk.TypeRange)
+	put(out, "environment", m, blk.TypeRange)
+	return b.body(blk.Body, "environment", m,
+		map[string]conv{"name": (*builder).scalar, "url": (*builder).scalar}, nil)
 }
 
 func (b *builder) strategyBlock(blk *hclsyntax.Block, out *yaml.Node) error {

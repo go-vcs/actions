@@ -1,0 +1,2 @@
+go test fuzz v1
+string("a: &a [x, x, x, x]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: &d [*c, *c, *c, *c]\non: push\njobs:\n  j:\n    runs-on: *d\n    steps: []\n")

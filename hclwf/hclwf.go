@@ -108,10 +108,10 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	// YAML reads a CRLF line break as one LF; so does this, or a heredoc of a
 	// file checked out on Windows would hold a "\r" the YAML model does not
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-	if pos, deep := tooDeep(data, lim.MaxNesting); deep {
+	bud.must(len(data)) // the lexing and the parse below are linear in the text
+	if pos, deep := scanDepth(data, lim.MaxNesting, bud); deep {
 		return nil, bud, newError(lineOf(data, pos), 0, fmt.Sprintf("nested deeper than %d", lim.MaxNesting))
 	}
-	bud.must(len(data)) // the parse below is linear in the text
 	file, diags := hclsyntax.ParseConfig(data, "workflow.hcl", hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, bud, diagError(diags)
@@ -122,7 +122,7 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	if err != nil {
 		return nil, bud, err
 	}
-	w, err = workflow.ParseNode(root, len(data), lim.Workflow)
+	w, err = workflow.ParseNode(root, len(data), bud.clamp(lim.Workflow))
 	if err != nil {
 		return nil, bud, err
 	}

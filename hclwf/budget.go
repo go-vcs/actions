@@ -1,6 +1,10 @@
 package hclwf
 
-import "time"
+import (
+	"time"
+
+	"github.com/go-vcs/actions/workflow"
+)
 
 // The work budget of one document.
 //
@@ -67,6 +71,24 @@ func (b *budget) must(n int) {
 	if err := b.charge(n); err != nil {
 		panic(err)
 	}
+}
+
+// clamp bounds the work of workflow.ParseNode by what is left of the document
+// budget: it visits one node and one byte of scalar per unit at most, so its own
+// counters (MaxNodes, MaxExpandedBytes) never exceed the units remaining. A
+// limit the caller set lower stays lower.
+func (b *budget) clamp(l workflow.Limits) workflow.Limits {
+	d := workflow.DefaultLimits()
+	if l.MaxNodes <= 0 {
+		l.MaxNodes = d.MaxNodes
+	}
+	if l.MaxExpandedBytes <= 0 {
+		l.MaxExpandedBytes = d.MaxExpandedBytes
+	}
+	left := int(min(b.left, int64(1<<31-1)))
+	l.MaxNodes = min(l.MaxNodes, left)
+	l.MaxExpandedBytes = min(l.MaxExpandedBytes, left)
+	return l
 }
 
 func (b *budget) clock() error {

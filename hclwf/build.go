@@ -36,6 +36,7 @@ type builder struct {
 	bud      *budget
 	depth    int
 	maxDepth int
+	index    map[*yaml.Node]map[string]*yaml.Node // keys of a mapping, see child
 }
 
 func (b *builder) errAt(r hcl.Range, f string, a ...any) error {
@@ -65,12 +66,28 @@ func put(m *yaml.Node, key string, v *yaml.Node, r hcl.Range) {
 	m.Content = append(m.Content, str(key, r), v)
 }
 
-// child returns the mapping or sequence stored under key in m, making it.
-func child(m *yaml.Node, key string, seq bool, r hcl.Range) *yaml.Node {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
+// child returns the mapping or sequence stored under key in m, making it. The
+// keys of m are indexed ONCE (charged by their number), then every lookup is a
+// map read charged one unit: a scan per block would cost keys x blocks, work
+// the budget never saw.
+func (b *builder) child(m *yaml.Node, key string, seq bool, r hcl.Range) *yaml.Node {
+	b.must(1)
+	idx, ok := b.index[m]
+	if !ok {
+		b.must(len(m.Content)/2 + 1)
+		idx = make(map[string]*yaml.Node, len(m.Content)/2+1)
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if _, dup := idx[m.Content[i].Value]; !dup {
+				idx[m.Content[i].Value] = m.Content[i+1]
+			}
 		}
+		if b.index == nil {
+			b.index = map[*yaml.Node]map[string]*yaml.Node{}
+		}
+		b.index[m] = idx
+	}
+	if n, ok := idx[key]; ok {
+		return n
 	}
 	var n *yaml.Node
 	if seq {
@@ -79,6 +96,7 @@ func child(m *yaml.Node, key string, seq bool, r hcl.Range) *yaml.Node {
 		n = mapping(r)
 	}
 	put(m, key, n, r)
+	idx[key] = n
 	return n
 }
 
@@ -181,7 +199,7 @@ func (b *builder) onBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	ev := mapping(blk.TypeRange)
-	put(child(out, "on", false, blk.TypeRange), b.label(blk, 0), ev, blk.LabelRanges[0])
+	put(b.child(out, "on", false, blk.TypeRange), b.label(blk, 0), ev, blk.LabelRanges[0])
 	list := (*builder).strList
 	err := b.body(blk.Body, "on", ev,
 		map[string]conv{
@@ -232,7 +250,7 @@ func (b *builder) inputBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	in := mapping(blk.TypeRange)
-	put(child(out, "inputs", false, blk.TypeRange), b.label(blk, 0), in, blk.LabelRanges[0])
+	put(b.child(out, "inputs", false, blk.TypeRange), b.label(blk, 0), in, blk.LabelRanges[0])
 	return b.body(blk.Body, "input", in,
 		map[string]conv{
 			"description": (*builder).scalar, "required": (*builder).scalar, "default": (*builder).scalar,
@@ -267,7 +285,7 @@ func (b *builder) jobBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	j := mapping(blk.TypeRange)
-	put(child(out, "jobs", false, blk.TypeRange), b.label(blk, 0), j, blk.LabelRanges[0])
+	put(b.child(out, "jobs", false, blk.TypeRange), b.label(blk, 0), j, blk.LabelRanges[0])
 	return b.body(blk.Body, "job", j,
 		map[string]conv{
 			"name": (*builder).scalar, "runs_on": (*builder).runsOn, "needs": (*builder).strList,
@@ -301,7 +319,7 @@ func (b *builder) stepBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 	if len(blk.Labels) == 1 {
 		put(s, "id", str(b.label(blk, 0), blk.LabelRanges[0]), blk.TypeRange)
 	}
-	steps := child(out, "steps", true, blk.TypeRange)
+	steps := b.child(out, "steps", true, blk.TypeRange)
 	steps.Content = append(steps.Content, s)
 	return b.body(blk.Body, "step", s,
 		map[string]conv{
@@ -325,7 +343,7 @@ func (b *builder) serviceBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	c := mapping(blk.TypeRange)
-	put(child(out, "services", false, blk.TypeRange), b.label(blk, 0), c, blk.LabelRanges[0])
+	put(b.child(out, "services", false, blk.TypeRange), b.label(blk, 0), c, blk.LabelRanges[0])
 	return b.containerBody(blk, c)
 }
 

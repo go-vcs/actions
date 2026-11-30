@@ -254,7 +254,8 @@ func TestBudgetOverrunUnwindsTheWalk(t *testing.T) {
 	// every smaller budget must be refused, wherever it runs out
 	file, _ := hclsyntax.ParseConfig(src, "t", hcl.InitialPos)
 	body := file.Body.(*hclsyntax.Body)
-	for left := int64(0); left < bud.spent-int64(len(src)); left += 7 {
+	toks, _ := hclsyntax.LexConfig(src, "t", hcl.InitialPos)
+	for left := int64(0); left < bud.spent-int64(len(src))-int64(len(toks)); left += 7 {
 		b := &builder{src: src, bud: newBudget(len(src), time.Minute, nil), maxDepth: 64}
 		b.bud.left = left
 		func() {
@@ -335,7 +336,9 @@ func TestTooDeepEdges(t *testing.T) {
 	}{
 		{"brackets after a closed comment", "/* x */ { { { {", true},
 		{"brackets inside a comment", "/* { { { { { */ {", false},
-		{"unterminated comment hides the rest", "/* { { { { {", false},
+		// hclsyntax's own lexer resumes after an unterminated comment; the
+		// bound reads its tokens, so it counts what the parser would see
+		{"unterminated comment: hclsyntax lexes the rest", "/* { { { { {", true},
 		{"single < is not a heredoc", "<abc\n{{{{{{", true},
 		{"<< without a tag", "<<\n{{{{{{", true},
 		{"<<- without a tag", "<<-\n{{{{{{", true},

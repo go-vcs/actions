@@ -1,161 +1,179 @@
 package hclwf
 
-// tooDeep is the pre-scan that runs BEFORE hcl.ParseConfig, which has no depth
-// bound of its own. It follows quoted strings, interpolations, heredocs and
-// comments, so a bracket inside a string neither counts nor hides a real one: a
-// count that ignored strings could be driven negative by a string of closers
-// and then undercount (TestScanSound drives exactly that).
+import (
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+)
+
+// tooDeep bounds how deep hclsyntax's recursive-descent parser will recurse
+// BEFORE it is called: hcl has no depth limit, and a stack overflow is a fatal
+// error no recover sees.
 //
-// A frame is an open bracket, an open interpolation, an open string or an open
-// heredoc; frames inside strings count, so "${ ${ ${" is as deep as it looks.
-// It returns the byte offset where the stack first exceeds max.
+// It reads the tokens of hclsyntax.LexConfig, the lexer the parser itself
+// consumes, and has no lexer of its own: strings, heredocs (any tag), comments
+// and template escapes are whatever hclsyntax says they are, so the two cannot
+// disagree about what is code.
+//
+// Every token that makes parser.go (hcl/v2 v2.25.0) recurse is charged to one
+// depth counter; the document is refused when it passes max:
+//
+//   - frames, one each: OBrace (finishParsingBodyBlock/parseObjectCons,
+//     parser.go:296,1415), OBrack (parseTupleCons, finishParsingForExpr and the
+//     index traversal, parser.go:836,1335,1588), OParen (parenthesised term and
+//     function call, parser.go:964,1166), OQuote and OHeredoc
+//     (parseTemplateInner, parser.go:1051), TemplateInterp and TemplateControl
+//     (ParseExpression inside a template, parser_template.go:403,476).
+//   - a run of prefix operators: a Bang, or a Minus that follows no operand,
+//     recurses through parseExpressionWithTraversals into
+//     parseExpressionTerm again (parser.go:1073-1102). The run stays charged
+//     until a token that cannot be part of the operand (a binary operator, ?, :,
+//     a comma), so "!!(x)[!!(x)[" is charged for every "!".
+//   - each "?" of a conditional: the true and false branches call
+//     ParseExpression again (parser.go:517,537). Charged until a comma or, in a
+//     frame where a newline ends the item (the body and an object), a newline.
+//   - each %{if} and %{for} directive of a template, which templateParser
+//     nests (parser_template.go:102-106, parseIf, parseFor), until its %{endif}
+//     or %{endfor}.
+//
+// The count over-approximates the real recursion: it never lets a document
+// through that the parser would recurse deeper on, and a closer that does not
+// match the open frame closes nothing. The tokens are charged to the document
+// budget. The result is the byte offset of the token that passed max.
 func tooDeep(data []byte, max int) (int, bool) {
-	const (
-		fBracket = iota // ( [ {
-		fInterp         // ${ or %{ inside a string or heredoc
-		fString         // an open quoted string
-		fHeredoc        // an open heredoc body
-	)
-	var st []byte
-	var tags [][]byte // terminators of the open heredocs
-	push := func(f byte) bool {
-		st = append(st, f)
-		return len(st) > max
+	return scanDepth(data, max, nil)
+}
+
+type frame struct {
+	open    hclsyntax.TokenType
+	nl      bool // a newline ends the item here
+	tern    int  // "?" seen in this item
+	pending int  // prefix operators of the operand in progress
+	ctrl    int  // open %{if}/%{for} (template frames)
+}
+
+func (f *frame) cost() int {
+	c := f.tern + f.pending + f.ctrl
+	if f.open != hclsyntax.TokenNil {
+		c++
 	}
-	// interp reports a ${ or %{. The $${ and %%{ escapes count too: reading
-	// them as interpolations can only overcount, never undercount.
-	interp := func(i int) bool {
-		c := data[i]
-		return (c == '$' || c == '%') && i+1 < len(data) && data[i+1] == '{'
+	return c
+}
+
+// operandEnd reports whether a token can end an operand, so that a following
+// Minus is the binary operator.
+func operandEnd(t hclsyntax.TokenType) bool {
+	switch t {
+	case hclsyntax.TokenIdent, hclsyntax.TokenNumberLit, hclsyntax.TokenCParen,
+		hclsyntax.TokenCBrack, hclsyntax.TokenCBrace, hclsyntax.TokenCQuote,
+		hclsyntax.TokenCHeredoc, hclsyntax.TokenTemplateSeqEnd:
+		return true
 	}
-	for i := 0; i < len(data); {
-		top := byte(255)
-		if len(st) > 0 {
-			top = st[len(st)-1]
+	return false
+}
+
+func closes(open, closer hclsyntax.TokenType) bool {
+	switch closer {
+	case hclsyntax.TokenCBrace:
+		return open == hclsyntax.TokenOBrace
+	case hclsyntax.TokenCBrack:
+		return open == hclsyntax.TokenOBrack
+	case hclsyntax.TokenCParen:
+		return open == hclsyntax.TokenOParen
+	case hclsyntax.TokenCQuote:
+		return open == hclsyntax.TokenOQuote
+	case hclsyntax.TokenCHeredoc:
+		return open == hclsyntax.TokenOHeredoc
+	case hclsyntax.TokenTemplateSeqEnd:
+		return open == hclsyntax.TokenTemplateInterp || open == hclsyntax.TokenTemplateControl
+	}
+	return false
+}
+
+// scanDepth is tooDeep with the document budget (nil in tests that only ask
+// the question): the tokens are charged before they are walked.
+func scanDepth(data []byte, max int, bud *budget) (int, bool) {
+	toks, _ := hclsyntax.LexConfig(data, "workflow.hcl", hcl.InitialPos)
+	if bud != nil {
+		bud.must(len(toks))
+	}
+	stack := []*frame{{nl: true}}
+	total := 0
+	prev := hclsyntax.TokenNil
+	top := func() *frame { return stack[len(stack)-1] }
+	resetPending := func() {
+		f := top()
+		total -= f.pending
+		f.pending = 0
+	}
+	for i, tk := range toks {
+		t := tk.Type
+		if t == hclsyntax.TokenComment || t == hclsyntax.TokenEOF {
+			continue
 		}
-		c := data[i]
-		switch top {
-		case fString:
-			switch {
-			case c == '\\':
-				i += 2
-				continue
-			case c == '"' || c == '\n':
-				st = st[:len(st)-1]
-			case interp(i):
-				if push(fInterp) {
-					return i, true
-				}
-				i += 2
-				continue
+		if t == hclsyntax.TokenNewline && !top().nl {
+			continue // not significant here: prev is unchanged
+		}
+		switch t {
+		case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenOParen,
+			hclsyntax.TokenOQuote, hclsyntax.TokenOHeredoc,
+			hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
+			stack = append(stack, &frame{open: t, nl: t == hclsyntax.TokenOBrace})
+			total++
+		case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen,
+			hclsyntax.TokenCQuote, hclsyntax.TokenCHeredoc, hclsyntax.TokenTemplateSeqEnd:
+			if f := top(); closes(f.open, t) {
+				total -= f.cost()
+				stack = stack[:len(stack)-1]
 			}
-		case fHeredoc:
-			switch {
-			case c == '\n':
-				j := i + 1
-				for j < len(data) && (data[j] == ' ' || data[j] == '\t') {
-					j++
-				}
-				t := tags[len(tags)-1]
-				if j+len(t) <= len(data) && string(data[j:j+len(t)]) == string(t) {
-					k := j + len(t)
-					if k == len(data) || data[k] == '\n' || data[k] == '\r' {
-						st = st[:len(st)-1]
-						tags = tags[:len(tags)-1]
-						i = k
-						continue
+		case hclsyntax.TokenBang:
+			top().pending++
+			total++
+		case hclsyntax.TokenMinus:
+			if operandEnd(prev) {
+				resetPending()
+			} else {
+				top().pending++
+				total++
+			}
+		case hclsyntax.TokenQuestion:
+			resetPending()
+			top().tern++
+			total++
+		case hclsyntax.TokenColon, hclsyntax.TokenPlus, hclsyntax.TokenSlash, hclsyntax.TokenPercent,
+			hclsyntax.TokenAnd, hclsyntax.TokenOr, hclsyntax.TokenEqual, hclsyntax.TokenEqualOp,
+			hclsyntax.TokenNotEqual, hclsyntax.TokenLessThan, hclsyntax.TokenLessThanEq,
+			hclsyntax.TokenGreaterThan, hclsyntax.TokenGreaterThanEq, hclsyntax.TokenFatArrow,
+			hclsyntax.TokenEllipsis:
+			resetPending()
+		case hclsyntax.TokenStar:
+			if prev != hclsyntax.TokenDot && prev != hclsyntax.TokenOBrack {
+				resetPending() // a product; "a.*" and "a[*]" are splats, part of the operand
+			}
+		case hclsyntax.TokenComma, hclsyntax.TokenNewline:
+			f := top()
+			total -= f.pending + f.tern
+			f.pending, f.tern = 0, 0
+		case hclsyntax.TokenIdent:
+			// the keyword of a directive: the token after %{ or %{~
+			if len(stack) >= 3 && top().open == hclsyntax.TokenTemplateControl && prev == hclsyntax.TokenTemplateControl {
+				if tpl := stack[len(stack)-2]; tpl.open == hclsyntax.TokenOQuote || tpl.open == hclsyntax.TokenOHeredoc {
+					switch string(tk.Bytes) {
+					case "if", "for":
+						tpl.ctrl++
+						total++
+					case "endif", "endfor":
+						if tpl.ctrl > 0 {
+							tpl.ctrl--
+							total--
+						}
 					}
 				}
-			case interp(i):
-				if push(fInterp) {
-					return i, true
-				}
-				i += 2
-				continue
-			}
-		default: // code, inside a bracket or an interpolation
-			switch c {
-			case '"':
-				if push(fString) {
-					return i, true
-				}
-			case '(', '[', '{':
-				if push(fBracket) {
-					return i, true
-				}
-			case ')', ']', '}':
-				if len(st) > 0 {
-					st = st[:len(st)-1]
-				}
-			case '#':
-				i = skipLine(data, i)
-				continue
-			case '/':
-				if i+1 < len(data) && data[i+1] == '/' {
-					i = skipLine(data, i)
-					continue
-				}
-				if i+1 < len(data) && data[i+1] == '*' {
-					i = skipBlockComment(data, i+2)
-					continue
-				}
-			case '<':
-				if t, n := heredocTag(data, i); n > 0 {
-					if push(fHeredoc) {
-						return i, true
-					}
-					tags = append(tags, t)
-					i += n
-					continue
-				}
 			}
 		}
-		i++
+		prev = t
+		if total > max {
+			return toks[i].Range.Start.Byte, true
+		}
 	}
 	return 0, false
-}
-
-func skipLine(data []byte, i int) int {
-	for i < len(data) && data[i] != '\n' {
-		i++
-	}
-	return i
-}
-
-func skipBlockComment(data []byte, i int) int {
-	for i+1 < len(data) {
-		if data[i] == '*' && data[i+1] == '/' {
-			return i + 2
-		}
-		i++
-	}
-	return len(data)
-}
-
-// heredocTag recognises <<TAG or <<-TAG followed by a newline at data[i:], and
-// returns the tag and the number of bytes up to and including the newline.
-func heredocTag(data []byte, i int) ([]byte, int) {
-	j := i
-	if !(j+1 < len(data) && data[j] == '<' && data[j+1] == '<') {
-		return nil, 0
-	}
-	j += 2
-	if j < len(data) && data[j] == '-' {
-		j++
-	}
-	s := j
-	for j < len(data) && (data[j] == '_' || data[j] >= 'a' && data[j] <= 'z' || data[j] >= 'A' && data[j] <= 'Z' || data[j] >= '0' && data[j] <= '9') {
-		j++
-	}
-	if j == s {
-		return nil, 0
-	}
-	tag := data[s:j]
-	if j < len(data) && data[j] == '\r' {
-		j++
-	}
-	if j < len(data) && data[j] == '\n' {
-		return tag, j + 1 - i
-	}
-	return nil, 0
 }

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("x = \"%{if a}%{for b in c}%{if d}%{~ for e in f}${g ? h : i}%{endfor}%{endif}%{endfor}%{endif}\"\n")

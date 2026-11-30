@@ -274,12 +274,6 @@ func (e *emitter) scalar(n *yaml.Node, heredoc bool) string {
 // str writes a string: with ${{ e }} parts it is a template, a lone expression
 // is the bare HCL expression, and a multi-line text is a heredoc when it can be.
 func (e *emitter) str(n *yaml.Node, s string, heredoc bool) string {
-	if !strings.Contains(s, "${{") {
-		if heredoc && canHeredoc(s) {
-			return heredocOf(s, escapeText(s))
-		}
-		return quote(s)
-	}
 	t, err := expr.ParseTemplate(s, expr.Limits{})
 	if err != nil {
 		e.fail(n, "%v", err)

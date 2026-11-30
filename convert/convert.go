@@ -25,14 +25,8 @@ func Convert(src []byte) (out []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(src, &doc); err != nil {
-		return nil, fmt.Errorf("yaml: %w", err)
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
-		return nil, &Error{Msg: "the file holds no workflow"}
-	}
-	hcl, err := emit(doc.Content[0])
+	root := rootOf(src)
+	hcl, err := emit(root)
 	if err != nil {
 		return nil, err
 	}
@@ -40,6 +34,17 @@ func Convert(src []byte) (out []byte, err error) {
 		return nil, err
 	}
 	return hcl, nil
+}
+
+// rootOf is the top node of the one YAML document in src, nil when there is
+// none (workflow.Parse has already refused such a text, and the emitter refuses
+// a nil node as "a mapping is expected").
+func rootOf(src []byte) *yaml.Node {
+	var doc yaml.Node
+	if yaml.Unmarshal(src, &doc) == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 {
+		return doc.Content[0]
+	}
+	return nil
 }
 
 // verify parses the HCL and compares its model with the model of the YAML.

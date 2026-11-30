@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/go-vcs/actions/workflow"
+	"gopkg.in/yaml.v3"
 )
 
 const head = "name: x\non: push\njobs:\n  j:\n    runs-on: x\n"
@@ -31,6 +32,25 @@ func TestConvertRefusesWhatDoesNotSurvive(t *testing.T) {
 	out, err := Convert([]byte(head + "    steps:\n      - run: 'echo $${{ github.sha }}'\n"))
 	if err == nil || out != nil {
 		t.Fatalf("a dollar before an interpolation was written: %q %v", out, err)
+	}
+}
+
+func TestTheWorkflowParserSpeaksFirst(t *testing.T) {
+	_, err := Convert([]byte(head + "    unknown-key: 1\n    steps:\n      - run: x\n"))
+	if err == nil || !strings.Contains(err.Error(), `unknown key "unknown-key"`) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRootOf(t *testing.T) {
+	if rootOf([]byte("a: [")) != nil || rootOf(nil) != nil {
+		t.Fatal("a text that is not one document has a root")
+	}
+	if n := rootOf([]byte("a: 1\n")); n == nil || n.Kind != yaml.MappingNode {
+		t.Fatalf("a mapping: %v", n)
+	}
+	if _, err := emit(nil); err == nil {
+		t.Fatal("a nil root was emitted")
 	}
 }
 

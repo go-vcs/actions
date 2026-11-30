@@ -209,11 +209,12 @@ func (e *emitter) container(ind int, header string, v *yaml.Node) {
 			return
 		}
 		e.body(ind+2, v, containerAttrs, func(p pair) bool {
-			if p.key != "credentials" {
-				return false
+			switch p.key {
+			case "credentials":
+				e.block(ind+2, "credentials", func() { e.body(ind+4, p.val, credentialsAttrs, nil) })
+				return true
 			}
-			e.block(ind+2, "credentials", func() { e.body(ind+4, p.val, credentialsAttrs, nil) })
-			return true
+			return false
 		})
 	})
 }

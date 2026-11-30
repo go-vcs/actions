@@ -68,8 +68,11 @@ func TestFileInputAndOutput(t *testing.T) {
 }
 
 func TestRefusals(t *testing.T) {
-	if _, _, err := run(t, "", filepath.Join(t.TempDir(), "missing.yml")); err == nil {
-		t.Fatal("a missing file succeeded")
+	if _, _, err := run(t, "", filepath.Join(t.TempDir(), "missing.yml")); err == nil || !strings.Contains(err.Error(), "missing.yml") {
+		t.Fatalf("a missing file: %v", err)
+	}
+	if _, _, err := run(t, "", t.TempDir()); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("a directory as input: %v", err)
 	}
 	if _, _, err := run(t, "name: [unclosed"); err == nil {
 		t.Fatal("bad yaml succeeded")

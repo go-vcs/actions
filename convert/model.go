@@ -69,9 +69,6 @@ func walk(out *[]string, path, field string, v reflect.Value) {
 
 // canonString prints every ${{ }} expression of s in canonical form.
 func canonString(s string) string {
-	if !strings.Contains(s, "${{") {
-		return s
-	}
 	t, err := expr.ParseTemplate(s, expr.Limits{})
 	if err != nil {
 		return s

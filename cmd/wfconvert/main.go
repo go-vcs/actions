@@ -67,11 +67,8 @@ Comments, key order across blocks and layout of the YAML are not carried over.`,
 				}
 				return err
 			}
-			if _, err = f.Write(out); err != nil {
-				f.Close()
-				return err
-			}
-			return f.Close()
+			_, err = f.Write(out)
+			return errors.Join(err, f.Close())
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write the HCL to this file instead of standard output")

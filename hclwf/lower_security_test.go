@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-vcs/actions/expr"
 	"github.com/hashicorp/hcl/v2"
 )
 
@@ -65,9 +66,9 @@ func TestLoweringKeepsTheTree(t *testing.T) {
 		{"(a[*].b).c", ""},     // a property of a splat result: HCL errors, expr maps
 		{"a[*].b[0] == 1", ""}, // per-item index in HCL, filtered index in expr
 		{"a.*.b.0 == 1", ""},   // the legacy spelling of the same
-		{"(github.x).y", "(github.x).y"},
-		{"(a[*].b)[0]", "(a.*.b)[0]"},
-		{"fromJSON(a).b[0]", "fromJSON(a).b[0]"},
+		{"(github.x).y", "github.x.y"},
+		{"(a[*].b)[0]", "a.*.b[0]"},
+		{"fromJSON(a).b[0]", "fromjson(a).b[0]"},
 	} {
 		w, err := Parse(lowerDoc(c.hcl), Limits{})
 		if c.want == "" {
@@ -86,41 +87,33 @@ func TestLoweringKeepsTheTree(t *testing.T) {
 	}
 }
 
-// The text handed to expr.Parse is charged to the document budget and read with
-// a length bound of what is left, never on fresh limits.
-func TestCheckedChargesTheBudget(t *testing.T) {
-	b := &builder{bud: newBudget(10, time.Minute, nil)}
-	before := b.bud.left
-	func() {
-		defer func() { recover() }()
-		b.checked("a.b", rangeZero)
-	}()
-	if b.bud.left != before-3 {
-		t.Errorf("charged %d, want 3", before-b.bud.left)
+// The text of a tree is charged to the document budget, and the round trip
+// that proves it is read with a length bound of what is left, never on fresh
+// limits.
+func TestRenderChargesTheBudget(t *testing.T) {
+	a, _ := expr.Var("a")
+	ab, _ := expr.Prop(a, "b")
+	render := func(left int64) (panicked bool, after int64) {
+		b := &builder{bud: newBudget(10, time.Minute, nil)}
+		b.bud.left = left
+		defer func() { panicked = recover() != nil; after = b.bud.left }()
+		if got := b.render(ab, rangeZero); got != "a.b" {
+			t.Errorf("rendered %q", got)
+		}
+		return false, 0
 	}
-	// exactly the text's length left: the length bound of expr is 0 left, and a
-	// zero would mean its default of 21000
-	b.bud.left = 3
-	func() {
-		defer func() { recover() }()
-		b.checked("a.b", rangeZero)
-	}()
-	b.bud.left = 3
-	refusedExact := false
-	func() {
-		defer func() { refusedExact = recover() != nil }()
-		b.checked("a.b", rangeZero)
-	}()
-	if !refusedExact {
-		t.Error("a text that spends the whole budget was read on expr's default length")
+	if p, after := render(10); p || after != 7 {
+		t.Errorf("10 left: refused=%v, %d left, want 7", p, after)
 	}
-	b.bud.left = 2
-	refused := false
-	func() {
-		defer func() { refused = recover() != nil }()
-		b.checked("a.b", rangeZero)
-	}()
-	if !refused {
-		t.Error("a text past the budget was read")
+	if p, after := render(3); p || after != 0 {
+		t.Errorf("exactly the text's length left: refused=%v, %d left", p, after)
+	}
+	// nothing left: the length bound of expr is 0, and a zero would mean its
+	// default of 21000
+	if p, _ := render(0); !p {
+		t.Error("a text read with nothing left of the budget")
+	}
+	if p, after := render(2); !p || after != 2 {
+		t.Errorf("a text past the budget: refused=%v, %d left, want 2 (nothing charged)", p, after)
 	}
 }

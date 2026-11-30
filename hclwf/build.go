@@ -36,6 +36,7 @@ type builder struct {
 	bud      *budget
 	depth    int
 	maxDepth int
+	cur      hcl.Range                            // the expression being lowered, for a constructor's refusal
 	index    map[*yaml.Node]map[string]*yaml.Node // keys of a mapping, see child
 }
 

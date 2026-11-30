@@ -1,6 +1,7 @@
 package hclwf
 
 import (
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -15,10 +16,12 @@ import (
 // Lowering of HCL expressions.
 //
 // An HCL expression is never evaluated, not by HCL and not through cty. It is
-// lowered to the text of one expression of package expr (fully parenthesised,
-// so the text is its own canonical form), and that text is read back by
-// expr.Parse, which stays the ONLY parser and evaluator of expressions: what
-// expr does not accept is refused here, whatever the lowering wrote.
+// lowered to a TREE of package expr (expr.Lit, expr.Prop, ...), never to the
+// text of one: a front end that writes text and has it parsed back has two
+// readings of the same expression, and they differ (a literal followed by a
+// step, a variable named NaN). The tree is the model's own; expr.Render prints
+// it only where the workflow model wants text, and proves the text first by
+// parsing it back and requiring the same tree.
 //
 //	needs.build-linux.result == "success"      (needs.build-linux.result == 'success')
 //	matrix.os[0]                               matrix.os[0]
@@ -27,30 +30,32 @@ import (
 //
 // In a string position an expression becomes ${{ e }}: a template string with
 // parts "x${e}y" becomes "x${{ e }}y", a bare expression becomes "${{ e }}".
+// That is the one place a tree becomes text again: the workflow model reads
+// the text of the result with its own parser (workflow.ParseNode), and the
+// two are held together by Render's round trip, not by a shared tree.
 //
 // Refused, with a message that names the construct: arithmetic, ?:, for
 // expressions, %{ } directives, tuple and object literals, a splat that does
 // not end the path, and "..." in a call.
 
-// exprText lowers e to expr text and checks it with expr.Parse.
+// exprText lowers e to a tree and prints it, proven by a round trip.
 func (b *builder) exprText(e hclsyntax.Expression) string {
-	var sb strings.Builder
-	b.lower(&sb, e)
-	return b.checked(sb.String(), e.Range())
+	return b.render(b.lower(e), e.Range())
 }
 
-func (b *builder) checked(text string, r hcl.Range) string {
-	// the text is charged to the document budget, and expr's own length bound is
-	// what is left of it: no expression is read on fresh limits
-	b.must(len(text))
+// render prints n. The text is charged to the document budget, and expr's own
+// length bound is what is left of it: no expression is read on fresh limits.
+func (b *builder) render(n expr.Node, r hcl.Range) string {
 	lim := expr.DefaultLimits()
 	lim.MaxLength = int(min(int64(lim.MaxLength), b.bud.left))
 	if lim.MaxLength < 1 {
 		lim.MaxLength = 1
 	}
-	if _, err := expr.Parse(text, lim); err != nil {
+	text, err := expr.Render(n, lim)
+	if err != nil {
 		panic(b.errAt(r, "expression refused: %v", err))
 	}
+	b.must(len(text))
 	return text
 }
 
@@ -58,48 +63,56 @@ func (b *builder) refuse(e hclsyntax.Expression, what string) {
 	panic(b.errAt(e.Range(), "%s is not supported in an expression", what))
 }
 
-func (b *builder) lower(sb *strings.Builder, e hclsyntax.Expression) {
+// built unwraps a constructor's answer: its refusal is that of the expression
+// being lowered.
+func (b *builder) built(n expr.Node, err error) expr.Node {
+	if err != nil {
+		panic(b.errAt(b.cur, "expression refused: %v", err))
+	}
+	return n
+}
+
+func (b *builder) lower(e hclsyntax.Expression) expr.Node {
 	b.enter(1, e.Range())
-	defer b.leave()
+	prev := b.cur
+	b.cur = e.Range()
+	defer func() { b.cur = prev; b.leave() }()
+	b.must(1)
 	switch e := e.(type) {
 	case *hclsyntax.LiteralValueExpr:
-		b.lowerLiteral(sb, e)
+		return b.lowerLiteral(e)
 	case *hclsyntax.ParenthesesExpr:
-		// kept: expr reads (e) as one primary, so a step after it applies to the
-		// whole of e, as in HCL
-		sb.WriteByte('(')
-		b.lower(sb, e.Expression)
-		sb.WriteByte(')')
+		// a tree has no parentheses: the step after (e) applies to the whole of e
+		// because the node is the whole of e
+		return b.lower(e.Expression)
 	case *hclsyntax.ScopeTraversalExpr:
 		root, ok := e.Traversal[0].(hcl.TraverseRoot)
 		if !ok {
 			b.refuse(e, "a traversal that does not start at a name")
 		}
 		b.must(len(root.Name))
-		sb.WriteString(root.Name)
-		b.steps(sb, e, e.Traversal[1:])
+		// a root named NaN or Infinity is a variable here, as in HCL; expr reads
+		// those two names as numbers, and Render refuses the tree that says so
+		return b.steps(b.built(expr.Var(root.Name)), e, e.Traversal[1:])
 	case *hclsyntax.RelativeTraversalExpr:
 		b.postfixSource(e, e.Source, len(e.Traversal) > 0 && isNumberIndex(e.Traversal[0]))
-		b.lower(sb, e.Source)
-		b.steps(sb, e, e.Traversal)
+		return b.steps(b.lower(e.Source), e, e.Traversal)
 	case *hclsyntax.IndexExpr:
 		b.postfixSource(e, e.Collection, isNumberLiteral(e.Key))
-		b.lower(sb, e.Collection)
-		sb.WriteByte('[')
-		b.lower(sb, e.Key)
-		sb.WriteByte(']')
+		recv := b.lower(e.Collection)
+		return expr.Index(recv, b.lower(e.Key))
 	case *hclsyntax.SplatExpr:
-		b.lowerSplat(sb, e)
+		return b.lowerSplat(e)
 	case *hclsyntax.UnaryOpExpr:
-		b.lowerUnary(sb, e)
+		return b.lowerUnary(e)
 	case *hclsyntax.BinaryOpExpr:
-		b.lowerBinary(sb, e)
+		return b.lowerBinary(e)
 	case *hclsyntax.FunctionCallExpr:
-		b.lowerCall(sb, e)
+		return b.lowerCall(e)
 	case *hclsyntax.TemplateExpr:
-		b.lowerTemplate(sb, e)
+		return b.lowerTemplate(e)
 	case *hclsyntax.TemplateWrapExpr:
-		b.lower(sb, e.Wrapped)
+		return b.lower(e.Wrapped)
 	case *hclsyntax.ConditionalExpr:
 		b.refuse(e, "a conditional (?:), which expr has no form for,")
 	case *hclsyntax.ForExpr:
@@ -110,73 +123,71 @@ func (b *builder) lower(sb *strings.Builder, e hclsyntax.Expression) {
 		b.refuse(e, "a list")
 	case *hclsyntax.ObjectConsExpr:
 		b.refuse(e, "an object")
-	default:
-		b.refuse(e, "this construct")
 	}
+	b.refuse(e, "this construct")
+	return nil
 }
 
-func (b *builder) lowerLiteral(sb *strings.Builder, l *hclsyntax.LiteralValueExpr) {
-	r := l.Range()
+func (b *builder) lowerLiteral(l *hclsyntax.LiteralValueExpr) expr.Node {
 	switch {
 	case l.Val.IsNull():
-		sb.WriteString("null")
+		return b.built(expr.Lit(nil))
 	case l.Val.Type() == cty.Bool:
-		if l.Val.True() {
-			sb.WriteString("true")
-		} else {
-			sb.WriteString("false")
-		}
+		return b.built(expr.Lit(l.Val.True()))
 	case l.Val.Type() == cty.Number:
-		text := string(b.src[r.Start.Byte:r.End.Byte])
-		b.must(len(text))
-		sb.WriteString(text)
-	default:
-		b.refuse(l, "this literal")
+		return b.built(expr.Lit(b.number(l)))
 	}
+	b.refuse(l, "this literal")
+	return nil
 }
 
-// quote writes s as an expr string: single quotes, a quote doubled.
-func (b *builder) quote(sb *strings.Builder, s string) {
-	b.must(len(s))
-	sb.WriteByte('\'')
-	sb.WriteString(strings.ReplaceAll(s, "'", "''"))
-	sb.WriteByte('\'')
+// number reads the source text of a number literal as expr does: the nearest
+// float64 of the text. An overflow is refused, not turned into Infinity.
+func (b *builder) number(l *hclsyntax.LiteralValueExpr) float64 {
+	r := l.Range()
+	text := string(b.src[r.Start.Byte:r.End.Byte])
+	b.must(len(text))
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+		b.refuse(l, "a number outside the range of a float64")
+	}
+	return f
 }
 
-// steps writes the .name and [key] steps of a traversal.
-func (b *builder) steps(sb *strings.Builder, at hclsyntax.Expression, tr hcl.Traversal) {
+// steps applies the .name and [key] steps of a traversal to recv.
+func (b *builder) steps(recv expr.Node, at hclsyntax.Expression, tr hcl.Traversal) expr.Node {
 	b.must(1 + len(tr))
 	for _, s := range tr {
 		switch s := s.(type) {
 		case hcl.TraverseAttr:
 			b.must(len(s.Name))
-			sb.WriteByte('.')
-			sb.WriteString(s.Name)
+			p, err := expr.Prop(recv, s.Name)
+			recv = b.built(p, err)
 		case hcl.TraverseIndex:
-			sb.WriteByte('[')
+			var idx expr.Node
 			switch {
 			case s.Key.IsNull() || !s.Key.IsKnown():
 				b.refuse(at, "this index")
 			case s.Key.Type() == cty.String:
-				b.quote(sb, s.Key.AsString())
+				b.must(len(s.Key.AsString()))
+				idx = b.built(expr.Lit(s.Key.AsString()))
 			case s.Key.Type() == cty.Number:
-				// bounded BEFORE any formatting: Text('f') of 1e30000000 is a
-				// 30 MB string. An index is a whole number below 2^31.
+				// the number is bounded BEFORE any formatting: Text('f') of
+				// 1e30000000 is a 30 MB string. An index is a whole number below 2^31.
 				n, ok := smallIndex(s.Key)
 				if !ok {
 					b.refuse(at, "an index that is not a whole number below 2^31")
 				}
-				txt := strconv.Itoa(n)
-				b.must(len(txt))
-				sb.WriteString(txt)
+				idx = b.built(expr.Lit(float64(n)))
 			default:
 				b.refuse(at, "this index")
 			}
-			sb.WriteByte(']')
+			recv = expr.Index(recv, idx)
 		default:
 			b.refuse(at, "this traversal step")
 		}
 	}
+	return recv
 }
 
 var maxIndex = big.NewFloat(1<<31 - 1)
@@ -202,10 +213,10 @@ func isNumberLiteral(e hclsyntax.Expression) bool {
 	return ok && !l.Val.IsNull() && l.Val.Type() == cty.Number
 }
 
-// pathSource: what a step may follow without changing the tree. expr reads
-// "a.b" as prop(a, b), the same tree HCL builds, and "(e).b" as prop((e), b);
-// the text of a literal, a unary, a binary or a template followed by a step
-// does not read back as the tree HCL built ("1.e5", "!(a).b").
+// pathSource: what a step may follow. A step after a literal, a unary, a
+// binary or a template does the same thing in no two readings ("1.e5" is a
+// number, "!(a).b" negates a property): the shapes HCL gives a step are paths,
+// calls and what a parenthesis holds.
 func pathSource(e hclsyntax.Expression) bool {
 	switch e := e.(type) {
 	case *hclsyntax.ScopeTraversalExpr, *hclsyntax.FunctionCallExpr:
@@ -230,8 +241,8 @@ func splatSource(e hclsyntax.Expression) bool {
 	return false
 }
 
-// postfixSource refuses a step whose source expr would not read the way HCL
-// does. After a splat result only a numeric index is the same operation in
+// postfixSource refuses a step whose source expr would not evaluate the way
+// HCL does. After a splat result only a numeric index is the same operation in
 // both (expr indexes the filtered list; a property maps over it in both).
 func (b *builder) postfixSource(at, src hclsyntax.Expression, numeric bool) {
 	if pathSource(src) || (numeric && splatSource(src)) {
@@ -242,11 +253,11 @@ func (b *builder) postfixSource(at, src hclsyntax.Expression, numeric bool) {
 
 // lowerSplat handles a.*.b and a[*].b, which expr spells a.*.b: the path after
 // the splat is a plain traversal of the item.
-func (b *builder) lowerSplat(sb *strings.Builder, e *hclsyntax.SplatExpr) {
-	b.lower(sb, e.Source)
-	sb.WriteString(".*")
+func (b *builder) lowerSplat(e *hclsyntax.SplatExpr) expr.Node {
+	n := expr.Star(b.lower(e.Source))
 	switch each := e.Each.(type) {
 	case *hclsyntax.AnonSymbolExpr:
+		return n
 	case *hclsyntax.RelativeTraversalExpr:
 		if _, ok := each.Source.(*hclsyntax.AnonSymbolExpr); !ok {
 			b.refuse(e, "a splat over anything but a path")
@@ -259,63 +270,57 @@ func (b *builder) lowerSplat(sb *strings.Builder, e *hclsyntax.SplatExpr) {
 				b.refuse(e, "an index after a splat")
 			}
 		}
-		b.steps(sb, e, each.Traversal)
-	default:
-		b.refuse(e, "a splat over anything but a path")
+		return b.steps(n, e, each.Traversal)
 	}
+	b.refuse(e, "a splat over anything but a path")
+	return nil
 }
 
-func (b *builder) lowerUnary(sb *strings.Builder, e *hclsyntax.UnaryOpExpr) {
+func (b *builder) lowerUnary(e *hclsyntax.UnaryOpExpr) expr.Node {
 	switch e.Op {
 	case hclsyntax.OpLogicalNot:
-		sb.WriteString("!(")
-		b.lower(sb, e.Val)
-		sb.WriteByte(')')
+		return expr.Not(b.lower(e.Val))
 	case hclsyntax.OpNegate:
 		l, ok := e.Val.(*hclsyntax.LiteralValueExpr)
 		if !ok || l.Val.IsNull() || l.Val.Type() != cty.Number {
 			b.refuse(e, "arithmetic")
 		}
-		sb.WriteByte('-')
-		b.lowerLiteral(sb, l)
-	default:
-		b.refuse(e, "this operator")
+		return b.built(expr.Lit(-b.number(l)))
 	}
+	b.refuse(e, "this operator")
+	return nil
 }
 
 var binaryOps = map[*hclsyntax.Operation]string{
 	hclsyntax.OpEqual: "==", hclsyntax.OpNotEqual: "!=",
 	hclsyntax.OpLessThan: "<", hclsyntax.OpLessThanOrEqual: "<=",
 	hclsyntax.OpGreaterThan: ">", hclsyntax.OpGreaterThanOrEqual: ">=",
-	hclsyntax.OpLogicalAnd: "&&", hclsyntax.OpLogicalOr: "||",
 }
 
-func (b *builder) lowerBinary(sb *strings.Builder, e *hclsyntax.BinaryOpExpr) {
-	op, ok := binaryOps[e.Op]
-	if !ok {
+func (b *builder) lowerBinary(e *hclsyntax.BinaryOpExpr) expr.Node {
+	op, cmp := binaryOps[e.Op]
+	logic := e.Op == hclsyntax.OpLogicalAnd || e.Op == hclsyntax.OpLogicalOr
+	if !cmp && !logic {
 		b.refuse(e, "arithmetic")
 	}
-	sb.WriteByte('(')
-	b.lower(sb, e.LHS)
-	sb.WriteString(" " + op + " ")
-	b.lower(sb, e.RHS)
-	sb.WriteByte(')')
+	l := b.lower(e.LHS)
+	r := b.lower(e.RHS)
+	if logic {
+		return b.built(expr.Logic(e.Op == hclsyntax.OpLogicalAnd, l, r))
+	}
+	return b.built(expr.Cmp(op, l, r))
 }
 
-func (b *builder) lowerCall(sb *strings.Builder, e *hclsyntax.FunctionCallExpr) {
+func (b *builder) lowerCall(e *hclsyntax.FunctionCallExpr) expr.Node {
 	if e.ExpandFinal {
 		b.refuse(e, `"..." in a call`)
 	}
 	b.must(len(e.Name) + len(e.Args))
-	sb.WriteString(e.Name)
-	sb.WriteByte('(')
+	args := make([]expr.Node, len(e.Args))
 	for i, a := range e.Args {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		b.lower(sb, a)
+		args[i] = b.lower(a)
 	}
-	sb.WriteByte(')')
+	return b.built(expr.Call(e.Name, args...))
 }
 
 // interpolation reports whether a template part is text (a string literal) or
@@ -325,32 +330,27 @@ func interpolation(p hclsyntax.Expression) bool {
 	return !ok || l.Val.IsNull() || l.Val.Type() != cty.String
 }
 
-// lowerTemplate writes a template in expression position: a string literal, or
+// lowerTemplate lowers a template in expression position: a string literal, or
 // format('text{0}text', e0, ...).
-func (b *builder) lowerTemplate(sb *strings.Builder, t *hclsyntax.TemplateExpr) {
+func (b *builder) lowerTemplate(t *hclsyntax.TemplateExpr) expr.Node {
 	if s, ok := literalString(t); ok {
-		b.quote(sb, s)
-		return
+		b.must(len(s))
+		return b.built(expr.Lit(s))
 	}
 	var fmtStr strings.Builder
-	var args []hclsyntax.Expression
+	var args []expr.Node
 	for _, p := range t.Parts {
 		if interpolation(p) {
 			fmtStr.WriteString("{" + strconv.Itoa(len(args)) + "}")
-			args = append(args, p)
+			args = append(args, b.lower(p))
 			continue
 		}
 		s := p.(*hclsyntax.LiteralValueExpr).Val.AsString()
 		b.must(len(s))
 		fmtStr.WriteString(strings.NewReplacer("{", "{{", "}", "}}").Replace(s))
 	}
-	sb.WriteString("format(")
-	b.quote(sb, fmtStr.String())
-	for _, a := range args {
-		sb.WriteString(", ")
-		b.lower(sb, a)
-	}
-	sb.WriteByte(')')
+	f := b.built(expr.Lit(fmtStr.String()))
+	return b.built(expr.Call("format", append([]expr.Node{f}, args...)...))
 }
 
 // native lowers a value that is not a literal, in a string position: the

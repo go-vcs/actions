@@ -267,12 +267,22 @@ func TestInternalNodesAreRefused(t *testing.T) {
 	// parser; the lowering still refuses it
 	b, _, _ := newLowerer(`a`)
 	e := &hclsyntax.ScopeTraversalExpr{Traversal: hcl.Traversal{hcl.TraverseAttr{Name: "x"}}}
-	defer func() {
-		if _, ok := recover().(*Error); !ok {
-			t.Fatal("not refused")
-		}
-	}()
-	b.exprText(e)
+	refusal := func(what string, f func()) {
+		defer func() {
+			err, ok := recover().(*Error)
+			if !ok || !strings.Contains(err.Msg, what) {
+				t.Errorf("refusal %v, want one that says %q", err, what)
+			}
+		}()
+		f()
+	}
+	refusal("does not start at a name", func() { b.exprText(e) })
+	// a splat whose item is not the anonymous symbol cannot come from the parser either
+	s := &hclsyntax.SplatExpr{
+		Source: &hclsyntax.ScopeTraversalExpr{Traversal: hcl.Traversal{hcl.TraverseRoot{Name: "a"}}},
+		Each:   &hclsyntax.RelativeTraversalExpr{Source: &hclsyntax.ScopeTraversalExpr{Traversal: hcl.Traversal{hcl.TraverseRoot{Name: "z"}}}},
+	}
+	refusal("a splat over anything but a path", func() { b.exprText(s) })
 }
 
 // TestLiteralStringGuard: a template part that is not a string literal (a

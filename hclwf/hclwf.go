@@ -94,6 +94,10 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	bud = newBudget(len(data), lim.MaxTime, lim.Now)
 	defer func() {
 		if r := recover(); r != nil {
+			if e, ok := r.(*Error); ok { // a refusal of the walk (budget, depth)
+				w, err = nil, e
+				return
+			}
 			w, err = nil, newError(0, 0, "internal error while reading the document")
 		}
 	}()
@@ -103,17 +107,12 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	if pos, deep := tooDeep(data, lim.MaxNesting); deep {
 		return nil, bud, newError(lineOf(data, pos), 0, fmt.Sprintf("nested deeper than %d", lim.MaxNesting))
 	}
-	if err := bud.charge(len(data)); err != nil { // the parse below is linear in the text
-		return nil, bud, err
-	}
+	bud.must(len(data)) // the parse below is linear in the text
 	file, diags := hclsyntax.ParseConfig(data, "workflow.hcl", hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, bud, diagError(diags)
 	}
-	body, ok := file.Body.(*hclsyntax.Body)
-	if !ok {
-		return nil, bud, newError(0, 0, "not an HCL native syntax body")
-	}
+	body := file.Body.(*hclsyntax.Body) // hclsyntax.ParseConfig always returns one; run recovers if it ever did not
 	b := &builder{src: data, bud: bud, maxDepth: lim.MaxNesting}
 	root, err := b.document(body)
 	if err != nil {

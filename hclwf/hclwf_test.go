@@ -112,7 +112,7 @@ func TestRefusals(t *testing.T) {
 		"interpolation":    wrap(`step { run = "a ${matrix.os}" }`),
 		"for":              wrap(`step { run = [for x in y : x] }`),
 		"step label twice": wrap(`step "a" "b" { run = "x" }`),
-		"no steps":         `workflow "w" {` + "\n" + `on "push" {}` + "\n" + `job "j" { runs_on = "x" }}`,
+		"no steps":         `workflow "w" {` + "\n" + `on "push" {}` + "\n" + `job "j" { runs_on = "x" } }`,
 		"syntax":           `workflow "w" {`,
 		"label count":      `workflow "w" { on {} }`,
 		"bad key":          wrap(`step { run = "x" env = { (a) = "b" } }`),

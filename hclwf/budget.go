@@ -61,6 +61,14 @@ func (b *budget) charge(n int) error {
 	return nil
 }
 
+// must is charge for the walk: an overrun panics with the *Error, which run
+// recovers and returns.
+func (b *budget) must(n int) {
+	if err := b.charge(n); err != nil {
+		panic(err)
+	}
+}
+
 func (b *budget) clock() error {
 	if b.over == nil && b.now().After(b.deadline) {
 		b.over = &Error{Msg: "deadline exceeded"}

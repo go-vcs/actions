@@ -86,15 +86,20 @@ func yamlKey(name string) string { return strings.ReplaceAll(name, "_", "-") }
 
 // ---- the walk ----
 
-// enter charges one step, before it is done, and bounds the recursion.
-func (b *builder) enter(units int, r hcl.Range) error {
-	if err := b.bud.charge(units); err != nil {
-		return err
-	}
+// must charges n units before the work they pay for. An overrun unwinds the
+// whole walk with a panic carrying the *Error, which run turns back into the
+// error it returns: the budget is sticky, so every caller would only pass the
+// same error up, and a propagation written at each of fifteen call sites is
+// fifteen places to forget one.
+func (b *builder) must(n int) { b.bud.must(n) }
+
+// enter charges one step, before it is done, and bounds the recursion. The
+// pre-scan already refuses any text this deep; this is the second fence.
+func (b *builder) enter(units int, r hcl.Range) {
+	b.must(units)
 	if b.depth++; b.depth > b.maxDepth {
-		return b.errAt(r, "nested deeper than %d", b.maxDepth)
+		panic(b.errAt(r, "nested deeper than %d", b.maxDepth))
 	}
-	return nil
 }
 
 func (b *builder) leave() { b.depth-- }
@@ -112,7 +117,7 @@ func (b *builder) document(body *hclsyntax.Body) (*yaml.Node, error) {
 		return nil, b.errAt(blk.TypeRange, "workflow takes one label, its name")
 	}
 	root := mapping(blk.TypeRange)
-	put(root, "name", str(blk.Labels[0], blk.LabelRanges[0]), blk.TypeRange)
+	put(root, "name", str(b.label(blk, 0), blk.LabelRanges[0]), blk.TypeRange)
 	err := b.body(blk.Body, "workflow", root,
 		map[string]conv{"run_name": (*builder).scalar, "env": (*builder).strMap, "permissions": (*builder).permissions},
 		map[string]blockFn{
@@ -124,9 +129,7 @@ func (b *builder) document(body *hclsyntax.Body) (*yaml.Node, error) {
 
 // body walks the attributes (in source order) and blocks of one body.
 func (b *builder) body(body *hclsyntax.Body, what string, out *yaml.Node, attrs map[string]conv, blocks map[string]blockFn) error {
-	if err := b.enter(1+len(body.Attributes)+len(body.Blocks), body.SrcRange); err != nil {
-		return err
-	}
+	b.enter(1+len(body.Attributes)+len(body.Blocks), body.SrcRange)
 	defer b.leave()
 	as := make([]*hclsyntax.Attribute, 0, len(body.Attributes))
 	for _, a := range body.Attributes {
@@ -156,6 +159,16 @@ func (b *builder) body(body *hclsyntax.Body, what string, out *yaml.Node, attrs 
 	return nil
 }
 
+// label returns a block label. A label that holds "${{" (written $${{) would
+// read as an expression once it is a string of the model, so it is refused.
+func (b *builder) label(blk *hclsyntax.Block, i int) string {
+	s := blk.Labels[i]
+	if strings.Contains(s, "${{") {
+		panic(b.errAt(blk.LabelRanges[i], "a literal \"${{\" would be read as an expression by the workflow model"))
+	}
+	return s
+}
+
 func labels(b *builder, blk *hclsyntax.Block, n int) error {
 	if len(blk.Labels) != n {
 		return b.errAt(blk.TypeRange, "%s takes %d label(s)", blk.Type, n)
@@ -168,7 +181,7 @@ func (b *builder) onBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	ev := mapping(blk.TypeRange)
-	put(child(out, "on", false, blk.TypeRange), blk.Labels[0], ev, blk.LabelRanges[0])
+	put(child(out, "on", false, blk.TypeRange), b.label(blk, 0), ev, blk.LabelRanges[0])
 	list := (*builder).strList
 	err := b.body(blk.Body, "on", ev,
 		map[string]conv{
@@ -199,9 +212,7 @@ func (b *builder) cron(e hclsyntax.Expression) (*yaml.Node, error) {
 	if !ok {
 		return nil, b.errAt(e.Range(), "cron must be a list of strings")
 	}
-	if err := b.enter(1+len(t.Exprs), t.Range()); err != nil {
-		return nil, err
-	}
+	b.enter(1+len(t.Exprs), t.Range())
 	defer b.leave()
 	seq := sequence(t.Range())
 	for _, x := range t.Exprs {
@@ -221,7 +232,7 @@ func (b *builder) inputBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	in := mapping(blk.TypeRange)
-	put(child(out, "inputs", false, blk.TypeRange), blk.Labels[0], in, blk.LabelRanges[0])
+	put(child(out, "inputs", false, blk.TypeRange), b.label(blk, 0), in, blk.LabelRanges[0])
 	return b.body(blk.Body, "input", in,
 		map[string]conv{
 			"description": (*builder).scalar, "required": (*builder).scalar, "default": (*builder).scalar,
@@ -256,7 +267,7 @@ func (b *builder) jobBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	j := mapping(blk.TypeRange)
-	put(child(out, "jobs", false, blk.TypeRange), blk.Labels[0], j, blk.LabelRanges[0])
+	put(child(out, "jobs", false, blk.TypeRange), b.label(blk, 0), j, blk.LabelRanges[0])
 	return b.body(blk.Body, "job", j,
 		map[string]conv{
 			"name": (*builder).scalar, "runs_on": (*builder).runsOn, "needs": (*builder).strList,
@@ -288,7 +299,7 @@ func (b *builder) stepBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 	}
 	s := mapping(blk.TypeRange)
 	if len(blk.Labels) == 1 {
-		put(s, "id", str(blk.Labels[0], blk.LabelRanges[0]), blk.TypeRange)
+		put(s, "id", str(b.label(blk, 0), blk.LabelRanges[0]), blk.TypeRange)
 	}
 	steps := child(out, "steps", true, blk.TypeRange)
 	steps.Content = append(steps.Content, s)
@@ -314,7 +325,7 @@ func (b *builder) serviceBlock(blk *hclsyntax.Block, out *yaml.Node) error {
 		return err
 	}
 	c := mapping(blk.TypeRange)
-	put(child(out, "services", false, blk.TypeRange), blk.Labels[0], c, blk.LabelRanges[0])
+	put(child(out, "services", false, blk.TypeRange), b.label(blk, 0), c, blk.LabelRanges[0])
 	return b.containerBody(blk, c)
 }
 
@@ -357,26 +368,22 @@ func (b *builder) native(e hclsyntax.Expression) (*yaml.Node, error) {
 
 // scalar reads a string, number, bool or null literal.
 func (b *builder) scalar(e hclsyntax.Expression) (*yaml.Node, error) {
-	if err := b.bud.charge(1); err != nil {
-		return nil, err
-	}
+	b.must(1)
 	switch e := e.(type) {
 	case *hclsyntax.LiteralValueExpr:
-		return b.literal(e)
+		return b.literal(e), nil
 	case *hclsyntax.TemplateExpr:
 		if s, ok := literalString(e); ok {
-			if err := b.bud.charge(len(s)); err != nil {
-				return nil, err
+			if strings.Contains(s, "${{") {
+				return nil, b.errAt(e.Range(), "a literal \"${{\" would be read as an expression by the workflow model; write the expression natively")
 			}
+			b.must(len(s))
 			return str(s, e.Range()), nil
 		}
 	case *hclsyntax.UnaryOpExpr:
 		if e.Op == hclsyntax.OpNegate {
 			if l, ok := e.Val.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type() == cty.Number && !l.Val.IsNull() {
-				n, err := b.literal(l)
-				if err != nil {
-					return nil, err
-				}
+				n := b.literal(l)
 				n.Value = "-" + n.Value
 				n.Line, n.Column = e.Range().Start.Line, e.Range().Start.Column
 				return n, nil
@@ -386,17 +393,19 @@ func (b *builder) scalar(e hclsyntax.Expression) (*yaml.Node, error) {
 	return b.native(e)
 }
 
-func (b *builder) literal(l *hclsyntax.LiteralValueExpr) (*yaml.Node, error) {
+// literal reads a null, bool or number literal; any other literal value (HCL
+// has no other) panics with a refusal, which run returns.
+func (b *builder) literal(l *hclsyntax.LiteralValueExpr) *yaml.Node {
 	r := l.Range()
 	switch {
 	case l.Val.IsNull():
-		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}, r), nil
+		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}, r)
 	case l.Val.Type() == cty.Bool:
 		v := "false"
 		if l.Val.True() {
 			v = "true"
 		}
-		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: v}, r), nil
+		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: v}, r)
 	case l.Val.Type() == cty.Number:
 		// the spelling of the source, not the value: 1.10 stays 1.10
 		text := string(b.src[r.Start.Byte:r.End.Byte])
@@ -404,18 +413,16 @@ func (b *builder) literal(l *hclsyntax.LiteralValueExpr) (*yaml.Node, error) {
 		if strings.ContainsAny(text, ".eE") {
 			tag = "!!float"
 		}
-		if err := b.bud.charge(len(text)); err != nil {
-			return nil, err
-		}
-		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: text}, r), nil
+		b.must(len(text))
+		return at(&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: text}, r)
 	}
-	return nil, b.errAt(r, "unsupported literal")
+	panic(b.errAt(r, "unsupported literal"))
 }
 
 // condition is an if: a native expression (lowered in lower.go) or a bool.
 func (b *builder) condition(e hclsyntax.Expression) (*yaml.Node, error) {
 	if l, ok := e.(*hclsyntax.LiteralValueExpr); ok && !l.Val.IsNull() && l.Val.Type() == cty.Bool {
-		return b.literal(l)
+		return b.literal(l), nil
 	}
 	return b.native(e)
 }
@@ -426,9 +433,7 @@ func (b *builder) strList(e hclsyntax.Expression) (*yaml.Node, error) {
 	if !ok {
 		return b.scalar(e)
 	}
-	if err := b.enter(1+len(t.Exprs), t.Range()); err != nil {
-		return nil, err
-	}
+	b.enter(1+len(t.Exprs), t.Range())
 	defer b.leave()
 	seq := sequence(t.Range())
 	for _, x := range t.Exprs {
@@ -454,7 +459,7 @@ func (b *builder) key(k hclsyntax.Expression) (string, error) {
 			}
 		}
 	case *hclsyntax.TemplateExpr:
-		if s, ok := literalString(k); ok {
+		if s, ok := literalString(k); ok && !strings.Contains(s, "${{") {
 			return s, nil
 		}
 	}
@@ -466,9 +471,7 @@ func (b *builder) object(e hclsyntax.Expression, item conv) (*yaml.Node, error) 
 	if !ok {
 		return nil, b.errAt(e.Range(), "an object { name = value } is expected")
 	}
-	if err := b.enter(1+2*len(o.Items), o.Range()); err != nil {
-		return nil, err
-	}
+	b.enter(1+2*len(o.Items), o.Range())
 	defer b.leave()
 	m := mapping(o.Range())
 	for _, it := range o.Items {
@@ -476,9 +479,7 @@ func (b *builder) object(e hclsyntax.Expression, item conv) (*yaml.Node, error) 
 		if err != nil {
 			return nil, err
 		}
-		if err := b.bud.charge(len(k)); err != nil {
-			return nil, err
-		}
+		b.must(len(k))
 		v, err := item(b, it.ValueExpr)
 		if err != nil {
 			return nil, err
@@ -497,9 +498,7 @@ func (b *builder) strMap(e hclsyntax.Expression) (*yaml.Node, error) {
 func (b *builder) anyValue(e hclsyntax.Expression) (*yaml.Node, error) {
 	switch e := e.(type) {
 	case *hclsyntax.TupleConsExpr:
-		if err := b.enter(1+len(e.Exprs), e.Range()); err != nil {
-			return nil, err
-		}
+		b.enter(1+len(e.Exprs), e.Range())
 		defer b.leave()
 		seq := sequence(e.Range())
 		for _, x := range e.Exprs {

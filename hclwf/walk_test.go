@@ -13,7 +13,10 @@ import (
 // "internal error" is a recovered panic, a refusal by accident.
 func refused(t *testing.T, src string) {
 	t.Helper()
-	w, err := Parse([]byte(ml(src)), Limits{})
+	// "matrix.x" stands for an expression in the position; it is replaced by
+	// one that is refused wherever it is read (expressions are lowered at
+	// every position, lower_test.go), so a refusal here is the position's
+	w, err := Parse([]byte(ml(strings.ReplaceAll(src, "matrix.x", "a ? b : c"))), Limits{})
 	if err == nil {
 		t.Fatalf("accepted: %#v", w)
 	}
@@ -139,7 +142,6 @@ func TestEveryPositionRefuses(t *testing.T) {
 		"step labels":        inWorkflow(`step "a" "b" { run = "x" }`),
 		"step label ${{":     inWorkflow(`step "$${{ x }}" { run = "x" }`),
 		"step nonlit":        inWorkflow(`step { run = matrix.x }`),
-		"step interp":        inWorkflow(`step { run = "a ${matrix.x}" }`),
 		"step ${{":           inWorkflow(`step { run = "echo $${{ x }}" }`),
 		"step unknown":       inWorkflow(`step { nope = 1 }`),
 		"step unknown block": inWorkflow(`step { nope {} }`),

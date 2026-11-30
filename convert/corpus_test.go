@@ -43,6 +43,13 @@ func TestRealWorkflows(t *testing.T) {
 	}
 	sort.Strings(lines)
 	t.Logf("%d of %d converted; refused:\n  %s", converted, len(files), strings.Join(lines, "\n  "))
+	// the HCL side refuses nothing the YAML side accepts: every refusal is
+	// workflow.Parse's own
+	for r := range refused {
+		if !strings.HasPrefix(r, "workflow: ") {
+			t.Errorf("a real workflow refused by the HCL side: %s", r)
+		}
+	}
 	if converted*100 < len(files)*floorPercent {
 		t.Fatalf("only %d of %d converted, below %d%%", converted, len(files), floorPercent)
 	}

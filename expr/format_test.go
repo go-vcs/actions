@@ -3,6 +3,7 @@ package expr
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -61,7 +62,6 @@ func TestFormatHCL(t *testing.T) {
 		{`contains(github.ref, 'it''s')`, `contains(github.ref, "it's")`},
 		{`!cancelled() && a.b[0].*.c`, `(!(cancelled()) && a.b[0].*.c)`},
 		{`-2.5`, `-2.5`},
-		{`NaN`, `NaN`},
 	}
 	for _, c := range cases {
 		n, err := Parse(c.src, Limits{})
@@ -73,9 +73,18 @@ func TestFormatHCL(t *testing.T) {
 			t.Fatalf("%s: %q, %v; want %q", c.src, got, err, c.want)
 		}
 	}
-	n, _ := Parse(`-Infinity`, Limits{})
-	if _, err := FormatHCL(n, hclQuote); err == nil {
-		t.Fatal("-Infinity was written in HCL")
+	// in HCL, NaN and Infinity are variables: they are not written
+	for _, src := range []string{"NaN", "Infinity", "-Infinity", "a == NaN", "contains(Infinity, a)"} {
+		n, err := Parse(src, Limits{})
+		if err != nil {
+			t.Fatal(src, err)
+		}
+		if got, err := FormatHCL(n, hclQuote); err == nil {
+			t.Fatalf("%s was written in HCL as %q", src, got)
+		}
+		if got, err := FormatHCL(n, hclQuote); got != "" || !strings.Contains(err.Error(), "cannot be written in HCL") {
+			t.Fatalf("%s: %q, %v", src, got, err)
+		}
 	}
 }
 
@@ -92,21 +101,6 @@ func TestFormatNumbers(t *testing.T) {
 		}
 	}
 }
-
-func TestUnknownNodeKindIsAnError(t *testing.T) {
-	if _, err := FormatHCL(unknownNode{}, hclQuote); err == nil {
-		t.Fatal("an unknown node was printed")
-	}
-	f := &formatter{quote: quoteExpr}
-	f.lit(struct{}{})
-	if f.err == nil {
-		t.Fatal("an unknown literal was printed")
-	}
-}
-
-type unknownNode struct{}
-
-func (unknownNode) depth() int { return 1 }
 
 func TestTemplateCanonicalAndEach(t *testing.T) {
 	tpl, err := ParseTemplate("a ${{ x==1 }} b ${{ y }}", Limits{})

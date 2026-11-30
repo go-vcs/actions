@@ -177,32 +177,35 @@ func TestNestingBeforeParse(t *testing.T) {
 	}
 }
 
+// refusal is the allow-list's answer for one document: "" when it is inside the
+// subset.
+func refusal(s string, max int) string { _, why := scan([]byte(s), max, nil); return why }
+
 func TestScanSound(t *testing.T) {
-	deep := func(s string, max int) bool { _, d := tooDeep([]byte(s), max); return d }
 	// a string of closers must not hide the brackets that follow
 	closers := `"` + strings.Repeat(")", 100) + `"`
-	if !deep(strings.Repeat("[", 60)+closers+strings.Repeat("[", 60), 100) {
-		t.Fatal("closers in a string hid 120 real brackets")
+	if refusal("x = "+strings.Repeat("[", 30)+closers+strings.Repeat("[", 30), 40) == "" {
+		t.Fatal("closers in a string hid 60 real brackets")
 	}
 	// brackets in strings, comments and heredocs are not nesting
 	for _, s := range []string{
-		`"` + strings.Repeat("(", 200) + `"`,
+		`x = "` + strings.Repeat("(", 200) + `"`,
 		"# " + strings.Repeat("(", 200),
 		"// " + strings.Repeat("{", 200),
 		"/* " + strings.Repeat("[", 200) + " */",
-		"x = <<EOT\n" + strings.Repeat("(", 200) + "\nEOT\n",
+		"a {\nx = <<EOT\n" + strings.Repeat("(", 200) + "\nEOT\n}\n",
 	} {
-		if deep(s, 64) {
-			t.Fatalf("refused %.20q", s)
+		if why := refusal(s, 32); why != "" {
+			t.Fatalf("refused %.20q: %s", s, why)
 		}
 	}
-	// interpolations nest, in strings and in heredocs
-	if !deep(`"`+strings.Repeat("${", 70), 64) || !deep("<<EOT\n"+strings.Repeat("${", 70), 64) {
+	// interpolations nest, in strings (a heredoc may not nest at all)
+	if refusal(`x = "`+strings.Repeat("${", 70), 64) == "" {
 		t.Fatal("interpolation nesting not counted")
 	}
 	// an escaped quote does not close the string
-	if deep(`"\"`+strings.Repeat("(", 200)+`"`, 64) {
-		t.Fatal("escaped quote closed the string")
+	if why := refusal(`x = "\"`+strings.Repeat("(", 200)+`"`, 32); why != "" {
+		t.Fatalf("escaped quote closed the string: %s", why)
 	}
 }
 

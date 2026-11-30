@@ -14,14 +14,15 @@ import (
 
 func readFile(name string) ([]byte, error) { return os.ReadFile(filepath.Join("testdata", name)) }
 
-// FuzzDepthBound is the soundness property of the nesting bound: a text it lets
+// FuzzDepthBound is the soundness property of the allow-list: a text it lets
 // through is parsed by hclsyntax with the goroutine stack capped at 1 MiB (the
-// bound, at 64, needs about 100 KiB; 32-bit hosts cap at 250 MB), so a count
-// that undershoots the parser's recursion is a fatal stack overflow the fuzzer
+// bound needs about 100 KiB; 32-bit hosts cap at 250 MB), so a weight that
+// undershoots the parser's recursion is a fatal stack overflow the fuzzer
 // reports as a crash. The committed corpus (testdata/fuzz/FuzzDepthBound) holds
-// each shape of security_test.go at the size where the bound is crossed.
+// the shapes the two deny-list scans were beaten by.
 func FuzzDepthBound(f *testing.F) {
-	f.Add([]byte("x = !!!!(a)[!!!!(b)[c]] ? [d ? e : f] : \"%{if a}${b ? c : d}%{endif}\"\n"))
+	f.Add([]byte("x = !(a)[!(b)[c]] == [d == e] && \"${b == c}\"\n"))
+	f.Add([]byte("x = <<EOT\n${a}\nEOT\n"))
 	old := debug.SetMaxStack(1 << 20)
 	f.Cleanup(func() { debug.SetMaxStack(old) })
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -29,7 +30,7 @@ func FuzzDepthBound(f *testing.F) {
 			return
 		}
 		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-		if _, deep := tooDeep(data, 64); deep {
+		if refusal(string(data), DefaultLimits().MaxNesting) != "" {
 			return
 		}
 		hclsyntax.ParseConfig(data, "f.hcl", hcl.InitialPos)

@@ -146,7 +146,7 @@ func TestEveryPositionRefuses(t *testing.T) {
 		"step if":            inWorkflow(`step { run = "x" ; if = matrix.x }`),
 		"step env":           inWorkflow(`step { run = "x" ; env = { A = matrix.x } }`),
 		"step with":          inWorkflow(`step { run = "x" ; with = { A = matrix.x } }`),
-		"step negate":        inWorkflow(`step { run = "x" ; timeout_minutes = -matrix.x }`),
+		"step negate":        inWorkflow(`step { run = "x" ; timeout_minutes = !matrix.x }`),
 		// container, service, credentials
 		"container label":    inWorkflow(`container "x" { image = "i" }`),
 		"container attr":     inWorkflow(`container { nope = 1 }`),
@@ -254,8 +254,9 @@ func TestBudgetOverrunUnwindsTheWalk(t *testing.T) {
 	// every smaller budget must be refused, wherever it runs out
 	file, _ := hclsyntax.ParseConfig(src, "t", hcl.InitialPos)
 	body := file.Body.(*hclsyntax.Body)
-	toks, _ := hclsyntax.LexConfig(src, "t", hcl.InitialPos)
-	for left := int64(0); left < bud.spent-int64(len(src))-int64(len(toks)); left += 7 {
+	pre := newBudget(len(src), time.Minute, nil) // what the scan charged before the walk
+	scan(src, DefaultLimits().MaxNesting, pre)
+	for left := int64(0); left < bud.spent-int64(len(src))-pre.spent; left += 7 {
 		b := &builder{src: src, bud: newBudget(len(src), time.Minute, nil), maxDepth: 64}
 		b.bud.left = left
 		func() {
@@ -326,28 +327,29 @@ func TestErrorText(t *testing.T) {
 	}
 }
 
-// ---- the pre-scan ----
+// ---- the allow-list scan ----
 
-func TestTooDeepEdges(t *testing.T) {
+func TestScanEdges(t *testing.T) {
 	cases := []struct {
 		name string
 		src  string
 		deep bool
 	}{
-		{"brackets after a closed comment", "/* x */ { { { {", true},
-		{"brackets inside a comment", "/* { { { { { */ {", false},
+		{"brackets after a closed comment", "x = /* x */ [ [ [ [", true},
+		{"brackets inside a comment", "x = /* [ [ [ [ [ */ [", true}, // the one real "[" is unterminated
+		{"brackets inside a comment, closed", "x = /* [ [ [ [ [ */ [a]", false},
 		// hclsyntax's own lexer resumes after an unterminated comment; the
-		// bound reads its tokens, so it counts what the parser would see
-		{"unterminated comment: hclsyntax lexes the rest", "/* { { { { {", true},
-		{"single < is not a heredoc", "<abc\n{{{{{{", true},
-		{"<< without a tag", "<<\n{{{{{{", true},
-		{"<<- without a tag", "<<-\n{{{{{{", true},
-		{"a heredoc hides brackets", "<<EOT\n{{{{{{\nEOT\n", false},
-		{"<< then a space", "a = << b\n{{{{{{", true},
+		// scan reads its tokens, so it sees what the parser would see
+		{"unterminated comment: hclsyntax lexes the rest", "x = [ [ [ [ /* [ [", true},
+		{"single < is not a heredoc", "x = <abc\n[[[[[[", true},
+		{"<< without a tag", "x = <<\n[[[[[[", true},
+		{"<<- without a tag", "x = <<-\n[[[[[[", true},
+		{"a heredoc hides brackets", "a {\nx = <<EOT\n[[[[[[\nEOT\n}\n", false},
+		{"<< then a space", "a = << b\n[[[[[[", true},
 	}
 	for _, c := range cases {
-		if _, deep := tooDeep([]byte(c.src), 3); deep != c.deep {
-			t.Errorf("%s: deep = %v", c.name, deep)
+		if got := refusal(c.src, 3) != ""; got != c.deep {
+			t.Errorf("%s: refused = %v (%q)", c.name, got, refusal(c.src, 3))
 		}
 	}
 }

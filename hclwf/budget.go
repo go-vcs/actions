@@ -26,6 +26,7 @@ type budget struct {
 	left     int64
 	spent    int64
 	charges  int
+	probes   int64 // keys examined by the indexed lookup, read by the tests that bound it
 	deadline time.Time
 	now      func() time.Time
 	over     error // sticky: the first overrun

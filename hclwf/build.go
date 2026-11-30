@@ -77,6 +77,7 @@ func (b *builder) child(m *yaml.Node, key string, seq bool, r hcl.Range) *yaml.N
 		b.must(len(m.Content)/2 + 1)
 		idx = make(map[string]*yaml.Node, len(m.Content)/2+1)
 		for i := 0; i+1 < len(m.Content); i += 2 {
+			b.bud.probes++ // counted so a test can bound the work without a clock
 			if _, dup := idx[m.Content[i].Value]; !dup {
 				idx[m.Content[i].Value] = m.Content[i+1]
 			}

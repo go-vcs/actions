@@ -8,9 +8,10 @@
 // YAML document. Two front ends, one set of rules: a workflow cannot be valid
 // in one format and invalid in the other.
 //
-// Bounds wrap hashicorp/hcl/v2, which has none: a size cap and a bracket
-// nesting pre-scan run before hcl.ParseConfig, then one work budget per
-// document (budget.go) is charged before every step of the walk.
+// Bounds wrap hashicorp/hcl/v2, which has none: a size cap and an ALLOW-LIST of
+// the grammar a workflow needs (scan.go) run on hclsyntax's own tokens before
+// hcl.ParseConfig, which never sees anything outside the subset; then one work
+// budget per document (budget.go) is charged before every step of the walk.
 package hclwf
 
 import (
@@ -26,8 +27,8 @@ import (
 
 // Limits bounds what an HCL workflow may cost. Zero fields take the defaults.
 type Limits struct {
-	MaxBytes   int           // size of the text (default 256 KiB, the YAML parser's)
-	MaxNesting int           // brackets, interpolations and strings nested (default 64)
+	MaxBytes   int           // size of the text (default 128 KiB: three times the largest of the 403 workflows of the corpus; the lexer alone allocates ~0.5 KiB a byte)
+	MaxNesting int           // depth weight of the allow-list scan: frames, operators, chained steps (default 32)
 	MaxTime    time.Duration // deadline of one parse (default 2 s); an overrun is an error even if the parse finished
 	Workflow   workflow.Limits
 
@@ -38,7 +39,7 @@ type Limits struct {
 
 // DefaultLimits are applied to zero fields.
 func DefaultLimits() Limits {
-	return Limits{MaxBytes: 256 << 10, MaxNesting: 64, MaxTime: 2 * time.Second}
+	return Limits{MaxBytes: 128 << 10, MaxNesting: 32, MaxTime: 2 * time.Second}
 }
 
 func (l Limits) withDefaults() Limits {
@@ -109,8 +110,8 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	// file checked out on Windows would hold a "\r" the YAML model does not
 	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	bud.must(len(data)) // the lexing and the parse below are linear in the text
-	if pos, deep := scanDepth(data, lim.MaxNesting, bud); deep {
-		return nil, bud, newError(lineOf(data, pos), 0, fmt.Sprintf("nested deeper than %d", lim.MaxNesting))
+	if pos, why := scan(data, lim.MaxNesting, bud); why != "" {
+		return nil, bud, newError(lineOf(data, pos), 0, why)
 	}
 	file, diags := hclsyntax.ParseConfig(data, "workflow.hcl", hcl.InitialPos)
 	if diags.HasErrors() {

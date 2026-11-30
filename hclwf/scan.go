@@ -1,179 +1,336 @@
 package hclwf
 
 import (
+	"fmt"
+
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 )
 
-// tooDeep bounds how deep hclsyntax's recursive-descent parser will recurse
-// BEFORE it is called: hcl has no depth limit, and a stack overflow is a fatal
-// error no recover sees.
+// The allow-list.
+//
+// hashicorp/hcl/v2 has no bound of any kind: a recursive-descent parser with no
+// depth limit (a stack overflow is a fatal error no recover sees) and
+// superlinear passes of its own. A DENY-list ("count what recurses") was tried
+// twice and was beaten twice, each time by a construct that recurses and had
+// not been counted. So this is the other way round: the grammar subset a
+// workflow needs is written down below, and every token or context outside it
+// is refused with a named error, BEFORE hclsyntax.ParseConfig runs.
 //
 // It reads the tokens of hclsyntax.LexConfig, the lexer the parser itself
 // consumes, and has no lexer of its own: strings, heredocs (any tag), comments
-// and template escapes are whatever hclsyntax says they are, so the two cannot
-// disagree about what is code.
+// and template escapes are whatever hclsyntax says they are.
 //
-// Every token that makes parser.go (hcl/v2 v2.25.0) recurse is charged to one
-// depth counter; the document is refused when it passes max:
+// ACCEPTED, and nothing else:
 //
-//   - frames, one each: OBrace (finishParsingBodyBlock/parseObjectCons,
-//     parser.go:296,1415), OBrack (parseTupleCons, finishParsingForExpr and the
-//     index traversal, parser.go:836,1335,1588), OParen (parenthesised term and
-//     function call, parser.go:964,1166), OQuote and OHeredoc
-//     (parseTemplateInner, parser.go:1051), TemplateInterp and TemplateControl
-//     (ParseExpression inside a template, parser_template.go:403,476).
-//   - a run of prefix operators: a Bang, or a Minus that follows no operand,
-//     recurses through parseExpressionWithTraversals into
-//     parseExpressionTerm again (parser.go:1073-1102). The run stays charged
-//     until a token that cannot be part of the operand (a binary operator, ?, :,
-//     a comma), so "!!(x)[!!(x)[" is charged for every "!".
-//   - each "?" of a conditional: the true and false branches call
-//     ParseExpression again (parser.go:517,537). Charged until a comma or, in a
-//     frame where a newline ends the item (the body and an object), a newline.
-//   - each %{if} and %{for} directive of a template, which templateParser
-//     nests (parser_template.go:102-106, parseIf, parseFor), until its %{endif}
-//     or %{endfor}.
+//  1. blocks and attributes: Ident, quoted labels, "=", "{ }" bodies, newlines,
+//     comments; at most maxBlocks blocks nested (the schema needs 4)
+//  2. string templates: "text ${ expr } text", "$${" and "%%{" escapes (they are
+//     part of the literal tokens), at most maxTemplates strings nested through
+//     interpolations; a heredoc (<<TAG, <<-TAG) only as the whole value of an
+//     attribute, never inside another template
+//  3. literals: numbers, true/false/null (Idents), a unary "-" only directly
+//     before a number literal
+//  4. traversals: name.name, name[expr], f(x).name, name.* (an attribute splat)
+//  5. function calls: name(expr, expr, ...) (no "..." expansion, no "::")
+//  6. parentheses, lists "[ a, b ]" and objects "{ name = value }"
+//  7. operators: ! (never twice in a row), == != < <= > >= && ||
 //
-// The count over-approximates the real recursion: it never lets a document
-// through that the parser would recurse deeper on, and a closer that does not
-// match the open frame closes nothing. The tokens are charged to the document
-// budget. The result is the byte offset of the token that passed max.
-func tooDeep(data []byte, max int) (int, bool) {
-	return scanDepth(data, max, nil)
-}
+// REFUSED: "for" expressions (a "for" right after "[" or "{"), the splat
+// "[*]", template directives "%{ }", arithmetic (+ - * / %), the conditional
+// "? :", ":" and "=>" and "...", "::", a run of unary operators (!! , !-, --),
+// a heredoc inside another template, and every other token. The 403 workflows
+// of the conformance corpus need none of them (convert/corpus_test.go).
+//
+// Depth. Every construct that makes the parser or the walk recurse is charged
+// one unit to ONE weight, kept on a stack of frames that is never reset by a
+// newline except where the parser itself ends an item at one (a block body and
+// an object): each open frame "( [ { ${ \" " costs 1, each binary operator,
+// "!", ".*" and each step that follows a ")" or "]" costs 1 until the item ends
+// (a comma, or a newline in a body), because the tree HCL builds for a chain
+// "a && b && c" or "a[b][c]" is as deep as the chain is long. The weight may not
+// pass max (default 32). With no unary run, no "for", no directive and no
+// conditional, nothing else recurses: the parser's loops over operators and
+// steps are iterative.
+//
+// Superlinear passes of hclsyntax, charged before it runs:
+//
+//   - meldConsecutiveStringLiterals (parser_template.go:761) joins the string
+//     literal tokens of a template one pair at a time, each join copying the
+//     whole prefix and each removal shifting the tail: quadratic per heredoc
+//     line. The scan charges the SUM OF THE PREFIX BYTES of every run of
+//     literal tokens, plus the tail shifts, to maxMeld (32 MiB per document).
+//   - the document is lexed twice (here and by ParseConfig): the token count is
+//     charged to the budget twice.
+
+const (
+	maxBlocks    = 6        // blocks nested; workflow > job > service > credentials is 4
+	maxTemplates = 4        // strings nested through interpolations
+	maxMeld      = 32 << 20 // bytes copied by hclsyntax's literal melding, per document
+)
+
+// maxTokens bounds what hclsyntax allocates after the first lex: the lexer and
+// the parser cost ~1.4 KiB a token measured (a text of "${a}" repeated), so
+// 32768 tokens are ~45 MiB however the bytes are spread. A variable only so a
+// test can lift it and see what the allow-list itself says of a bomb.
+var maxTokens = 32768
+
+type fkind int
+
+const (
+	fRoot fkind = iota
+	fBlock
+	fObject
+	fTuple
+	fIndex
+	fParen
+	fQuote
+	fHeredoc
+	fInterp
+)
 
 type frame struct {
-	open    hclsyntax.TokenType
-	nl      bool // a newline ends the item here
-	tern    int  // "?" seen in this item
-	pending int  // prefix operators of the operand in progress
-	ctrl    int  // open %{if}/%{for} (template frames)
+	kind fkind
+	ops  int // operators, "!", splats and chained steps of the item in progress
+	// template frames: runs of literal tokens, see maxMeld
+	runBytes, runToks, lits int
 }
 
-func (f *frame) cost() int {
-	c := f.tern + f.pending + f.ctrl
-	if f.open != hclsyntax.TokenNil {
-		c++
-	}
-	return c
-}
+func (f *frame) isTemplate() bool { return f.kind == fQuote || f.kind == fHeredoc }
 
-// operandEnd reports whether a token can end an operand, so that a following
-// Minus is the binary operator.
+// nl reports whether a newline ends the item in this frame: only a block body
+// and an object do (the parser pushes "include newlines" for them alone).
+func (f *frame) nl() bool { return f.kind == fRoot || f.kind == fBlock || f.kind == fObject }
+
 func operandEnd(t hclsyntax.TokenType) bool {
 	switch t {
 	case hclsyntax.TokenIdent, hclsyntax.TokenNumberLit, hclsyntax.TokenCParen,
 		hclsyntax.TokenCBrack, hclsyntax.TokenCBrace, hclsyntax.TokenCQuote,
-		hclsyntax.TokenCHeredoc, hclsyntax.TokenTemplateSeqEnd:
+		hclsyntax.TokenCHeredoc:
 		return true
 	}
 	return false
 }
 
-func closes(open, closer hclsyntax.TokenType) bool {
-	switch closer {
+func closes(k fkind, t hclsyntax.TokenType) bool {
+	switch t {
 	case hclsyntax.TokenCBrace:
-		return open == hclsyntax.TokenOBrace
+		return k == fBlock || k == fObject
 	case hclsyntax.TokenCBrack:
-		return open == hclsyntax.TokenOBrack
+		return k == fTuple || k == fIndex
 	case hclsyntax.TokenCParen:
-		return open == hclsyntax.TokenOParen
+		return k == fParen
 	case hclsyntax.TokenCQuote:
-		return open == hclsyntax.TokenOQuote
+		return k == fQuote
 	case hclsyntax.TokenCHeredoc:
-		return open == hclsyntax.TokenOHeredoc
+		return k == fHeredoc
 	case hclsyntax.TokenTemplateSeqEnd:
-		return open == hclsyntax.TokenTemplateInterp || open == hclsyntax.TokenTemplateControl
+		return k == fInterp
 	}
 	return false
 }
 
-// scanDepth is tooDeep with the document budget (nil in tests that only ask
-// the question): the tokens are charged before they are walked.
-func scanDepth(data []byte, max int, bud *budget) (int, bool) {
+// refusal reasons for the tokens a workflow is most likely to contain by habit
+var refusedTokens = map[hclsyntax.TokenType]string{
+	hclsyntax.TokenPlus: "arithmetic", hclsyntax.TokenSlash: "arithmetic",
+	hclsyntax.TokenPercent: "arithmetic", hclsyntax.TokenStarStar: "arithmetic",
+	hclsyntax.TokenQuestion: "a conditional (?:)", hclsyntax.TokenColon: "\":\"",
+	hclsyntax.TokenFatArrow: "\"=>\"", hclsyntax.TokenEllipsis: "\"...\"",
+	hclsyntax.TokenDoubleColon: "\"::\"", hclsyntax.TokenTemplateControl: "a %{ } directive",
+}
+
+// scan checks data against the allow-list and returns the byte offset and the
+// reason of the first refusal, or "" when the document is inside the subset.
+// bud is charged before the tokens are walked (nil in tests that only ask the
+// question).
+func scan(data []byte, max int, bud *budget) (int, string) {
 	toks, _ := hclsyntax.LexConfig(data, "workflow.hcl", hcl.InitialPos)
-	if bud != nil {
-		bud.must(len(toks))
+	if len(toks) > maxTokens {
+		return len(data), fmt.Sprintf("more than %d tokens", maxTokens)
 	}
-	stack := []*frame{{nl: true}}
-	total := 0
-	prev := hclsyntax.TokenNil
+	if bud != nil {
+		bud.must(2 * len(toks)) // this lex, and the one of ParseConfig
+	}
+	stack := []*frame{{kind: fRoot}}
 	top := func() *frame { return stack[len(stack)-1] }
-	resetPending := func() {
+	weight, blocks, templates := 0, 0, 0
+	meld := 0
+	prev := hclsyntax.TokenNil   // last significant token
+	prevNN := hclsyntax.TokenNil // last significant token that is not a newline
+	var bad string
+	var badPos int
+	refuse := func(i int, f string, a ...any) {
+		if bad == "" {
+			bad, badPos = fmt.Sprintf(f, a...), toks[i].Range.Start.Byte
+		}
+	}
+	// next is the type of the next token that is neither a comment nor a newline
+	next := func(i int) hclsyntax.TokenType {
+		for i++; i < len(toks); i++ {
+			if t := toks[i].Type; t != hclsyntax.TokenComment && t != hclsyntax.TokenNewline {
+				return t
+			}
+		}
+		return hclsyntax.TokenEOF
+	}
+	charge := func(n int) { top().ops += n; weight += n }
+	push := func(k fkind) {
+		stack = append(stack, &frame{kind: k})
+		weight++
+	}
+	pop := func() {
 		f := top()
-		total -= f.pending
-		f.pending = 0
+		weight -= 1 + f.ops
+		stack = stack[:len(stack)-1]
+	}
+	endItem := func() {
+		f := top()
+		weight -= f.ops
+		f.ops = 0
+	}
+	litTok := func(f *frame, n int) {
+		f.runBytes += n
+		f.runToks++
+		f.lits++
+		if f.runToks > 1 {
+			meld += f.runBytes // the join copies the whole prefix
+		}
 	}
 	for i, tk := range toks {
 		t := tk.Type
 		if t == hclsyntax.TokenComment || t == hclsyntax.TokenEOF {
 			continue
 		}
-		if t == hclsyntax.TokenNewline && !top().nl {
+		f := top()
+		if t == hclsyntax.TokenNewline && !f.nl() {
 			continue // not significant here: prev is unchanged
 		}
-		switch t {
-		case hclsyntax.TokenOBrace, hclsyntax.TokenOBrack, hclsyntax.TokenOParen,
-			hclsyntax.TokenOQuote, hclsyntax.TokenOHeredoc,
-			hclsyntax.TokenTemplateInterp, hclsyntax.TokenTemplateControl:
-			stack = append(stack, &frame{open: t, nl: t == hclsyntax.TokenOBrace})
-			total++
-		case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen,
-			hclsyntax.TokenCQuote, hclsyntax.TokenCHeredoc, hclsyntax.TokenTemplateSeqEnd:
-			if f := top(); closes(f.open, t) {
-				total -= f.cost()
-				stack = stack[:len(stack)-1]
+		if f.isTemplate() {
+			switch t {
+			case hclsyntax.TokenQuotedLit, hclsyntax.TokenStringLit:
+				litTok(f, len(tk.Bytes))
+			case hclsyntax.TokenTemplateInterp:
+				f.runBytes, f.runToks = 0, 0
+				push(fInterp)
+			case hclsyntax.TokenCQuote, hclsyntax.TokenCHeredoc:
+				if closes(f.kind, t) {
+					meld += f.lits * (f.lits - 1) / 2 * 16 // the tail shifts of every removal
+					templates--
+					pop()
+				} else {
+					refuse(i, "unbalanced %s", t)
+				}
+			default:
+				if why, ok := refusedTokens[t]; ok {
+					refuse(i, "%s is outside the allowed subset", why)
+				} else {
+					refuse(i, "token %s is outside the allowed subset", t)
+				}
 			}
-		case hclsyntax.TokenBang:
-			top().pending++
-			total++
-		case hclsyntax.TokenMinus:
-			if operandEnd(prev) {
-				resetPending()
-			} else {
-				top().pending++
-				total++
-			}
-		case hclsyntax.TokenQuestion:
-			resetPending()
-			top().tern++
-			total++
-		case hclsyntax.TokenColon, hclsyntax.TokenPlus, hclsyntax.TokenSlash, hclsyntax.TokenPercent,
-			hclsyntax.TokenAnd, hclsyntax.TokenOr, hclsyntax.TokenEqual, hclsyntax.TokenEqualOp,
-			hclsyntax.TokenNotEqual, hclsyntax.TokenLessThan, hclsyntax.TokenLessThanEq,
-			hclsyntax.TokenGreaterThan, hclsyntax.TokenGreaterThanEq, hclsyntax.TokenFatArrow,
-			hclsyntax.TokenEllipsis:
-			resetPending()
-		case hclsyntax.TokenStar:
-			if prev != hclsyntax.TokenDot && prev != hclsyntax.TokenOBrack {
-				resetPending() // a product; "a.*" and "a[*]" are splats, part of the operand
-			}
-		case hclsyntax.TokenComma, hclsyntax.TokenNewline:
-			f := top()
-			total -= f.pending + f.tern
-			f.pending, f.tern = 0, 0
-		case hclsyntax.TokenIdent:
-			// the keyword of a directive: the token after %{ or %{~
-			if len(stack) >= 3 && top().open == hclsyntax.TokenTemplateControl && prev == hclsyntax.TokenTemplateControl {
-				if tpl := stack[len(stack)-2]; tpl.open == hclsyntax.TokenOQuote || tpl.open == hclsyntax.TokenOHeredoc {
-					switch string(tk.Bytes) {
-					case "if", "for":
-						tpl.ctrl++
-						total++
-					case "endif", "endfor":
-						if tpl.ctrl > 0 {
-							tpl.ctrl--
-							total--
-						}
+		} else {
+			switch t {
+			case hclsyntax.TokenNewline:
+				endItem()
+			case hclsyntax.TokenComma:
+				endItem()
+			case hclsyntax.TokenEqual, hclsyntax.TokenNumberLit:
+			case hclsyntax.TokenIdent:
+				if string(tk.Bytes) == "for" && (prevNN == hclsyntax.TokenOBrack || prevNN == hclsyntax.TokenOBrace) {
+					refuse(i, "a for expression is outside the allowed subset")
+				}
+			case hclsyntax.TokenOQuote, hclsyntax.TokenOHeredoc:
+				if t == hclsyntax.TokenOHeredoc && (f.kind != fBlock || prevNN != hclsyntax.TokenEqual) {
+					refuse(i, "a heredoc is allowed only as the whole value of an attribute")
+				}
+				if templates++; templates > maxTemplates {
+					refuse(i, "strings nested deeper than %d", maxTemplates)
+				}
+				if t == hclsyntax.TokenOQuote {
+					push(fQuote)
+				} else {
+					push(fHeredoc)
+				}
+			case hclsyntax.TokenOBrace:
+				if prevNN == hclsyntax.TokenIdent || prevNN == hclsyntax.TokenCQuote {
+					if blocks++; blocks > maxBlocks {
+						refuse(i, "blocks nested deeper than %d", maxBlocks)
 					}
+					push(fBlock)
+				} else {
+					push(fObject)
+				}
+			case hclsyntax.TokenOBrack:
+				if operandEnd(prev) {
+					charge(1) // a[b][c] nests one index per step
+					push(fIndex)
+				} else {
+					push(fTuple)
+				}
+			case hclsyntax.TokenOParen:
+				push(fParen)
+			case hclsyntax.TokenCBrace, hclsyntax.TokenCBrack, hclsyntax.TokenCParen, hclsyntax.TokenTemplateSeqEnd:
+				if len(stack) > 1 && closes(f.kind, t) {
+					if f.kind == fBlock {
+						blocks--
+					}
+					pop()
+				} else {
+					refuse(i, "unbalanced %s", t)
+				}
+			case hclsyntax.TokenDot:
+				if prev == hclsyntax.TokenCParen || prev == hclsyntax.TokenCBrack || prev == hclsyntax.TokenCQuote {
+					charge(1) // f(x).a and a[b].c wrap the step around the whole operand
+				}
+			case hclsyntax.TokenStar:
+				if prev != hclsyntax.TokenDot {
+					refuse(i, "arithmetic or a [*] splat is outside the allowed subset")
+				}
+				charge(1)
+			case hclsyntax.TokenBang:
+				if n := next(i); n == hclsyntax.TokenBang || n == hclsyntax.TokenMinus {
+					refuse(i, "a run of unary operators is outside the allowed subset")
+				}
+				charge(1)
+			case hclsyntax.TokenMinus:
+				if operandEnd(prev) {
+					refuse(i, "arithmetic is outside the allowed subset")
+				} else if next(i) != hclsyntax.TokenNumberLit {
+					refuse(i, "a unary minus is allowed only before a number literal")
+				}
+			case hclsyntax.TokenEqualOp, hclsyntax.TokenNotEqual, hclsyntax.TokenLessThan,
+				hclsyntax.TokenLessThanEq, hclsyntax.TokenGreaterThan, hclsyntax.TokenGreaterThanEq,
+				hclsyntax.TokenAnd, hclsyntax.TokenOr:
+				charge(1)
+			default:
+				if why, ok := refusedTokens[t]; ok {
+					refuse(i, "%s is outside the allowed subset", why)
+				} else {
+					refuse(i, "token %s is outside the allowed subset", t)
 				}
 			}
 		}
+		if bad == "" && weight > max {
+			refuse(i, "nested deeper than %d", max)
+		}
+		if bad == "" && meld > maxMeld {
+			refuse(i, "string literals too costly for the HCL parser (more than %d MiB of joins)", maxMeld>>20)
+		}
+		if bad != "" {
+			if bud != nil {
+				bud.must(meld >> 4)
+			}
+			return badPos, bad
+		}
 		prev = t
-		if total > max {
-			return toks[i].Range.Start.Byte, true
+		if t != hclsyntax.TokenNewline {
+			prevNN = t
 		}
 	}
-	return 0, false
+	if len(stack) > 1 {
+		return len(data), "unterminated block, bracket or string"
+	}
+	if bud != nil {
+		bud.must(meld >> 4) // the copies are work too
+	}
+	return 0, ""
 }

@@ -80,6 +80,7 @@ func FuzzLower(f *testing.F) {
 		`a`, `a.b-c[0]`, `!a && (b || c)`, `"x${a}y"`, `"$${a}"`, `f(a, "b")`,
 		`a[*].b`, `a ? b : c`, `[for x in y : x]`, `1 + 2`, `-1`, `"%{ if a }b%{ endif }"`,
 		`contains(github.ref, "it's")`, `"{0}${a}"`,
+		`(!a).b`, `(a[*].b)[0]`, `a.*.b[0]`, `a[1e30000000]`, `(1).e5`,
 	} {
 		f.Add(s)
 	}

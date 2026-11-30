@@ -1,6 +1,7 @@
 package hclwf
 
 import (
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,15 @@ func (b *builder) exprText(e hclsyntax.Expression) string {
 }
 
 func (b *builder) checked(text string, r hcl.Range) string {
-	if _, err := expr.Parse(text, expr.Limits{}); err != nil {
+	// the text is charged to the document budget, and expr's own length bound is
+	// what is left of it: no expression is read on fresh limits
+	b.must(len(text))
+	lim := expr.DefaultLimits()
+	lim.MaxLength = int(min(int64(lim.MaxLength), b.bud.left))
+	if lim.MaxLength < 1 {
+		lim.MaxLength = 1
+	}
+	if _, err := expr.Parse(text, lim); err != nil {
 		panic(b.errAt(r, "expression refused: %v", err))
 	}
 	return text
@@ -56,7 +65,11 @@ func (b *builder) lower(sb *strings.Builder, e hclsyntax.Expression) {
 	case *hclsyntax.LiteralValueExpr:
 		b.lowerLiteral(sb, e)
 	case *hclsyntax.ParenthesesExpr:
+		// kept: expr reads (e) as one primary, so a step after it applies to the
+		// whole of e, as in HCL
+		sb.WriteByte('(')
 		b.lower(sb, e.Expression)
+		sb.WriteByte(')')
 	case *hclsyntax.ScopeTraversalExpr:
 		root, ok := e.Traversal[0].(hcl.TraverseRoot)
 		if !ok {
@@ -66,9 +79,11 @@ func (b *builder) lower(sb *strings.Builder, e hclsyntax.Expression) {
 		sb.WriteString(root.Name)
 		b.steps(sb, e, e.Traversal[1:])
 	case *hclsyntax.RelativeTraversalExpr:
+		b.postfixSource(e, e.Source, len(e.Traversal) > 0 && isNumberIndex(e.Traversal[0]))
 		b.lower(sb, e.Source)
 		b.steps(sb, e, e.Traversal)
 	case *hclsyntax.IndexExpr:
+		b.postfixSource(e, e.Collection, isNumberLiteral(e.Key))
 		b.lower(sb, e.Collection)
 		sb.WriteByte('[')
 		b.lower(sb, e.Key)
@@ -145,7 +160,13 @@ func (b *builder) steps(sb *strings.Builder, at hclsyntax.Expression, tr hcl.Tra
 			case s.Key.Type() == cty.String:
 				b.quote(sb, s.Key.AsString())
 			case s.Key.Type() == cty.Number:
-				txt := s.Key.AsBigFloat().Text('f', -1)
+				// bounded BEFORE any formatting: Text('f') of 1e30000000 is a
+				// 30 MB string. An index is a whole number below 2^31.
+				n, ok := smallIndex(s.Key)
+				if !ok {
+					b.refuse(at, "an index that is not a whole number below 2^31")
+				}
+				txt := strconv.Itoa(n)
 				b.must(len(txt))
 				sb.WriteString(txt)
 			default:
@@ -158,6 +179,67 @@ func (b *builder) steps(sb *strings.Builder, at hclsyntax.Expression, tr hcl.Tra
 	}
 }
 
+var maxIndex = big.NewFloat(1<<31 - 1)
+
+// smallIndex reads a number as an index without formatting it: the comparison
+// against the bound costs O(1) whatever the exponent.
+func smallIndex(v cty.Value) (int, bool) {
+	f := v.AsBigFloat()
+	if f.Sign() < 0 || f.Cmp(maxIndex) > 0 || !f.IsInt() {
+		return 0, false
+	}
+	i, _ := f.Int64()
+	return int(i), true
+}
+
+func isNumberIndex(t hcl.Traverser) bool {
+	i, ok := t.(hcl.TraverseIndex)
+	return ok && !i.Key.IsNull() && i.Key.IsKnown() && i.Key.Type() == cty.Number
+}
+
+func isNumberLiteral(e hclsyntax.Expression) bool {
+	l, ok := e.(*hclsyntax.LiteralValueExpr)
+	return ok && !l.Val.IsNull() && l.Val.Type() == cty.Number
+}
+
+// pathSource: what a step may follow without changing the tree. expr reads
+// "a.b" as prop(a, b), the same tree HCL builds, and "(e).b" as prop((e), b);
+// the text of a literal, a unary, a binary or a template followed by a step
+// does not read back as the tree HCL built ("1.e5", "!(a).b").
+func pathSource(e hclsyntax.Expression) bool {
+	switch e := e.(type) {
+	case *hclsyntax.ScopeTraversalExpr, *hclsyntax.FunctionCallExpr:
+		return true
+	case *hclsyntax.RelativeTraversalExpr:
+		return pathSource(e.Source)
+	case *hclsyntax.IndexExpr:
+		return pathSource(e.Collection)
+	case *hclsyntax.ParenthesesExpr:
+		return pathSource(e.Expression)
+	}
+	return false
+}
+
+func splatSource(e hclsyntax.Expression) bool {
+	switch e := e.(type) {
+	case *hclsyntax.SplatExpr:
+		return true
+	case *hclsyntax.ParenthesesExpr:
+		return splatSource(e.Expression)
+	}
+	return false
+}
+
+// postfixSource refuses a step whose source expr would not read the way HCL
+// does. After a splat result only a numeric index is the same operation in
+// both (expr indexes the filtered list; a property maps over it in both).
+func (b *builder) postfixSource(at, src hclsyntax.Expression, numeric bool) {
+	if pathSource(src) || (numeric && splatSource(src)) {
+		return
+	}
+	b.refuse(at, "a step after this expression")
+}
+
 // lowerSplat handles a.*.b and a[*].b, which expr spells a.*.b: the path after
 // the splat is a plain traversal of the item.
 func (b *builder) lowerSplat(sb *strings.Builder, e *hclsyntax.SplatExpr) {
@@ -168,6 +250,14 @@ func (b *builder) lowerSplat(sb *strings.Builder, e *hclsyntax.SplatExpr) {
 	case *hclsyntax.RelativeTraversalExpr:
 		if _, ok := each.Source.(*hclsyntax.AnonSymbolExpr); !ok {
 			b.refuse(e, "a splat over anything but a path")
+		}
+		// in HCL every step runs on EACH item (a[*].b[0] is the first of every
+		// b); in expr an index after .* picks from the filtered list. The two
+		// agree on names only.
+		for _, s := range each.Traversal {
+			if isNumberIndex(s) {
+				b.refuse(e, "an index after a splat")
+			}
 		}
 		b.steps(sb, e, each.Traversal)
 	default:

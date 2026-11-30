@@ -71,7 +71,10 @@ func TestRefusals(t *testing.T) {
 	if _, _, err := run(t, "", filepath.Join(t.TempDir(), "missing.yml")); err == nil || !strings.Contains(err.Error(), "missing.yml") {
 		t.Fatalf("a missing file: %v", err)
 	}
-	if _, _, err := run(t, "", t.TempDir()); err == nil || !strings.Contains(err.Error(), "directory") {
+	// reading a directory fails with a message that depends on the system, but
+	// always names it; a swallowed read error would be a conversion error instead
+	dir := t.TempDir()
+	if _, _, err := run(t, "", dir); err == nil || !strings.Contains(err.Error(), dir) {
 		t.Fatalf("a directory as input: %v", err)
 	}
 	if _, _, err := run(t, "name: [unclosed"); err == nil {

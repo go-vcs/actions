@@ -1,7 +1,6 @@
 package hclwf
 
 import (
-	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -48,9 +47,6 @@ func (b *builder) exprText(e hclsyntax.Expression) string {
 func (b *builder) render(n expr.Node, r hcl.Range) string {
 	lim := expr.DefaultLimits()
 	lim.MaxLength = int(min(int64(lim.MaxLength), b.bud.left))
-	if lim.MaxLength < 1 {
-		lim.MaxLength = 1
-	}
 	text, err := expr.Render(n, lim)
 	if err != nil {
 		panic(b.errAt(r, "expression refused: %v", err))
@@ -148,7 +144,7 @@ func (b *builder) number(l *hclsyntax.LiteralValueExpr) float64 {
 	text := string(b.src[r.Start.Byte:r.End.Byte])
 	b.must(len(text))
 	f, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+	if err != nil { // ParseFloat answers an overflow with ±Inf and an error
 		b.refuse(l, "a number outside the range of a float64")
 	}
 	return f

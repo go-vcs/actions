@@ -348,6 +348,16 @@ func TestChildLookupIsIndexedAndCharged(t *testing.T) {
 	t.Logf("%d bytes: err=%v spent=%d units time=%v", len(data), err, bud.spent, dur)
 	// measured 40-100 ms (under a fuzzer on every core); a scan per block is
 	// ~29000^2/2 key comparisons, seconds, for the same few units charged
+	//
+	// The charge is checked everywhere (deterministic); the wall time is not
+	// under the race detector, which slows the linear walk 10x by itself
+	// (CI race-fuzz measured 1218 ns a unit on the correct code).
+	if bud.spent > int64(4*len(data)) {
+		t.Errorf("%d units charged for %d bytes: the lookup is charged by the scan again", bud.spent, len(data))
+	}
+	if raceEnabled {
+		return
+	}
 	if ns := dur.Nanoseconds() / max(bud.spent, 1); ns > 1000 {
 		t.Errorf("%d ns per charged unit: work that is not charged", ns)
 	}

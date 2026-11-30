@@ -29,10 +29,10 @@ func refused(t *testing.T, src string) {
 	// the refusal must be the one written for the position, not a later one
 	// that happens to catch the same document
 	for marker, want := range map[string]string{
-		"matrix.x":    "not supported",
+		"matrix.x":    "outside the allowed subset", // the scan refuses ?: before any position is read
 		"(a) =":       "object key",
 		"a${b}":       "object key",
-		"[[matrix.x]": "not supported",
+		"[[matrix.x]": "outside the allowed subset",
 		"$${{ v }}":   "would be read as an expression",
 	} {
 		if strings.Contains(src, marker) && !strings.Contains(err.Error(), want) {

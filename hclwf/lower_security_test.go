@@ -67,7 +67,7 @@ func TestLoweringKeepsTheTree(t *testing.T) {
 		{"a[*].b[0] == 1", ""}, // per-item index in HCL, filtered index in expr
 		{"a.*.b.0 == 1", ""},   // the legacy spelling of the same
 		{"(github.x).y", "github.x.y"},
-		{"(a[*].b)[0]", "a.*.b[0]"},
+		{"(a.*.b)[0]", "a.*.b[0]"}, // [*] is refused by the scan; .* is the allowed spelling
 		{"fromJSON(a).b[0]", "fromjson(a).b[0]"},
 	} {
 		w, err := Parse(lowerDoc(c.hcl), Limits{})

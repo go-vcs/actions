@@ -73,6 +73,8 @@ func TestRenderRefusesWhatDoesNotReadBack(t *testing.T) {
 	n := must(Prop(must(Lit(1.0)), "b"))
 	if text, err := Render(n, Limits{}); err == nil {
 		t.Errorf("a property of a number rendered as %q", text)
+	} else if strings.Contains(err.Error(), "does not read back") {
+		t.Errorf("the parse error is hidden behind %v", err)
 	}
 }
 
@@ -165,6 +167,14 @@ func TestLogicFoldsItsOwnOperator(t *testing.T) {
 	}
 	if !equal(left, right) || !equal(left, flat) {
 		t.Fatal("the same run of && is three trees")
+	}
+	// a tree built without the constructor (Parse does) is read as folded
+	raw := logicNode{and: true, ops: []Node{a, logicNode{and: true, ops: []Node{b, c}, d: 2}}, d: 3}
+	if got := Canonical(raw); got != "(a && b && c)" {
+		t.Fatalf("Canonical of a nested run = %q", got)
+	}
+	if !equal(raw, flat) || !equal(flat, raw) {
+		t.Fatal("a nested run and a flat one are two trees")
 	}
 	or := must(Logic(false, a, must(Logic(true, b, c))))
 	if equal(or, must(Logic(true, a, must(Logic(true, b, c))))) {

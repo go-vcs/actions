@@ -54,7 +54,7 @@ func TestConditionDepthIsNotTheBlockDepth(t *testing.T) {
 		t.Errorf("40 operators: %v", err)
 	}
 	// blocks keep their own bound
-	deep := "x { " + strings.Repeat("x { ", 7) + strings.Repeat("} ", 8) + "}"
+	deep := "x { " + strings.Repeat("x { ", 7) + strings.Repeat("} ", 7) + "}"
 	_, err = Parse([]byte("workflow \"w\" {\n  on \"push\" {}\n  "+deep+"\n}\n"), Limits{})
 	if err == nil || !strings.Contains(err.Error(), "blocks nested deeper than") {
 		t.Errorf("deep blocks: %v", err)
@@ -98,8 +98,8 @@ func TestHeredocStoppedByTheClampIsWordedByHCL(t *testing.T) {
 }
 
 func TestStoppedByClamp(t *testing.T) {
-	yamlNodes := fmt.Errorf("line 1: more than 7 YAML nodes after alias expansion")
-	yamlBytes := fmt.Errorf("line 1: more than 7 bytes of scalars after alias expansion")
+	yamlNodes := realLimitError(t, workflow.Limits{MaxNodes: 2}, workflow.ErrNodeLimit)
+	yamlBytes := realLimitError(t, workflow.Limits{MaxExpandedBytes: 2}, workflow.ErrExpandedBytesLimit)
 	d := workflow.DefaultLimits()
 	low := workflow.Limits{MaxNodes: 10, MaxExpandedBytes: 10}
 	cases := []struct {

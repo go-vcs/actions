@@ -75,6 +75,27 @@ func (l Limits) withDefaults() Limits {
 type Error struct {
 	Line, Col int
 	Msg       string
+
+	limit error // the sentinel of a work limit that stopped the parse, else nil
+}
+
+// ErrNodeLimit and ErrExpandedBytesLimit are matched with errors.Is against the
+// refusal of Limits.MaxNodes and Limits.MaxExpandedBytes. They are set by the
+// parser where the limit trips, never read back from the text of a message,
+// which quotes names the document chose.
+var (
+	ErrNodeLimit          = errors.New("workflow: node limit")
+	ErrExpandedBytesLimit = errors.New("workflow: expanded bytes limit")
+)
+
+// Is reports whether e is the refusal of the work limit target names.
+func (e *Error) Is(target error) bool { return e.limit != nil && e.limit == target }
+
+// limitAt is errAt for the refusal of a work limit.
+func limitAt(n *yaml.Node, limit error, f string, a ...any) error {
+	e := errAt(n, f, a...).(*Error)
+	e.limit = limit
+	return e
 }
 
 func (e *Error) Error() string {
@@ -194,7 +215,7 @@ func (p *parser) visit(n *yaml.Node, depth int) (*yaml.Node, error) {
 	}
 	p.visited++
 	if p.visited > p.lim.MaxNodes {
-		return nil, errAt(n, "more than %d YAML nodes after alias expansion", p.lim.MaxNodes)
+		return nil, limitAt(n, ErrNodeLimit, "more than %d YAML nodes after alias expansion", p.lim.MaxNodes)
 	}
 	if depth > p.lim.MaxDepth {
 		return nil, errAt(n, "nested deeper than %d", p.lim.MaxDepth)
@@ -207,7 +228,7 @@ func (p *parser) visit(n *yaml.Node, depth int) (*yaml.Node, error) {
 		// document EXPANDS to are bounded, not only its nodes
 		p.bytes += len(n.Value)
 		if p.bytes > p.lim.MaxExpandedBytes {
-			return nil, errAt(n, "more than %d bytes of scalars after alias expansion", p.lim.MaxExpandedBytes)
+			return nil, limitAt(n, ErrExpandedBytesLimit, "more than %d bytes of scalars after alias expansion", p.lim.MaxExpandedBytes)
 		}
 	}
 	return n, nil

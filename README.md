@@ -269,6 +269,18 @@ Where GitHub documents no order, ours is: an object-valued matrix expression
 has its axes sorted by name; keys an `include` entry adds to a new combination
 are sorted. Fuzz targets `FuzzGlob` and `FuzzBuild`.
 
+## `runnerproto`: the gitea-runner wire protocol
+
+`runnerproto/` vendors Gitea's `ping.v1` and `runner.v1` protobuf definitions
+at a pinned upstream commit (see `runnerproto/NOTICE.md`; MIT) and holds the
+connect-go code generated from them. The generators are `tool` directives of
+`tools/protogen`; `go generate ./runnerproto` regenerates, and CI fails on a
+diff. `runnerproto/pingsvc` serves `ping.v1.PingService/Ping`, the first call
+`gitea-runner register` makes; it refuses a request over 4 KiB before decoding
+it (Gitea reads without a limit). Tested against the generated client, the raw
+bytes gitea-runner v6.0.1 sends, and (with `GITEA_RUNNER=<binary>`, in
+`conformance/`) a real `gitea-runner register`. Fuzz target `FuzzPing`.
+
 ## `conformance`: against act
 
 `conformance/` is a nested module (so `act` and its dependencies never reach a

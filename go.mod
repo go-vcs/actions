@@ -3,9 +3,11 @@ module github.com/go-vcs/actions
 go 1.27.4
 
 require (
+	connectrpc.com/connect/v2 v2.0.2
 	github.com/hashicorp/hcl/v2 v2.25.0
 	github.com/spf13/cobra v1.10.2
 	github.com/zclconf/go-cty v1.19.0
+	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 )
 

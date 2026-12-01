@@ -5,9 +5,11 @@ go 1.27.4
 require (
 	github.com/go-vcs/actions v0.0.0-00010101000000-000000000000
 	github.com/nektos/act v0.2.99
+	google.golang.org/protobuf v1.36.12
 )
 
 require (
+	connectrpc.com/connect/v2 v2.0.2 // indirect
 	dario.cat/mergo v1.0.2 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/ProtonMail/go-crypto v1.1.6 // indirect

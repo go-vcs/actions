@@ -256,6 +256,30 @@ func TestValidTextRefusesControlsAndBidi(t *testing.T) {
 	}
 }
 
+// A token that cannot be one of ours is refused before the store's lock is
+// taken, so malformed traffic never contends with the registrations that matter.
+func TestMalformedTokenIsRefusedWithoutTheLock(t *testing.T) {
+	s, _ := newStore(Config{})
+	s.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.Register(RegisterRequest{Name: "a", Token: "short"})
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		s.mu.Unlock()
+		<-done
+		t.Fatal("a malformed token waited for the store's lock")
+	}
+	s.mu.Unlock()
+	if err != ErrUnauthenticated {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestConcurrentRegisterOfOneTokenMakesOneRunner(t *testing.T) {
 	s, _ := newStore(Config{RegisterBurst: 1000, RegisterPerSec: 1000})
 	tok := reg(t, s, "o/r", false)

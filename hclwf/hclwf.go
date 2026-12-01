@@ -118,10 +118,7 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 		return nil, bud, diagError(diags)
 	}
 	body := file.Body.(*hclsyntax.Body) // hclsyntax.ParseConfig always returns one; run recovers if it ever did not
-	// the second fence is as deep as the scan lets a document be: an expression
-	// of MaxNesting under the blocks that hold it (scan.go bounds those apart)
-	b := &builder{src: data, bud: bud, maxDepth: lim.MaxNesting + maxBlocks}
-	root, err := b.document(body)
+	root, err := newBuilder(data, bud, lim).document(body)
 	if err != nil {
 		return nil, bud, err
 	}

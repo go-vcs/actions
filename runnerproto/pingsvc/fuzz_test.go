@@ -13,6 +13,17 @@ import (
 	pingv1 "github.com/go-vcs/actions/runnerproto/gen/ping/v1"
 )
 
+// replyBound is the documented bound on a reply: a request message at the limit
+// is echoed as "Hello, <data>!" (greetingBytes more), re-framed with a tag and a
+// two-byte length (frameBytes), plus the reply's own headers (headerAllowance;
+// a 4,096-byte message measures 4,117 bytes in all).
+const (
+	greetingBytes   = len("Hello, !")
+	frameBytes      = 3
+	headerAllowance = 128
+	replyBound      = MaxRequestBytes + greetingBytes + frameBytes + headerAllowance
+)
+
 var fuzzContentTypes = []string{
 	"application/proto", // the only one the runner sends
 	"application/json",
@@ -50,6 +61,8 @@ func FuzzPing(f *testing.F) {
 	ok, _ := proto.Marshal(&pingv1.PingRequest{Data: "runner-1"})
 	f.Add(uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), ok)
 	f.Add(uint8(0), uint8(2), uint8(0), uint8(0), uint8(1), ok)
+	atLimit, _ := proto.Marshal(&pingv1.PingRequest{Data: strings.Repeat("a", MaxRequestBytes-3)}) // exactly MaxRequestBytes: the largest echo
+	f.Add(uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), atLimit)
 	f.Add(uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), rawBody)
 	f.Add(uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), garbage(64))
 	f.Add(uint8(0), uint8(1), uint8(0), uint8(0), uint8(0), ok)
@@ -96,7 +109,7 @@ func FuzzPing(f *testing.F) {
 				size += len(k) + len(v)
 			}
 		}
-		if size > MaxRequestBytes {
+		if size > replyBound {
 			t.Fatalf("reply of %d bytes (path %d bytes, version %d, timeout %d)", size, len(target), len(version), len(tmo))
 		}
 		if read > MaxRequestBytes+bodyMargin+1<<12 {

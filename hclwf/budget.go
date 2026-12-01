@@ -1,7 +1,7 @@
 package hclwf
 
 import (
-	"strings"
+	"errors"
 	"time"
 
 	"github.com/go-vcs/actions/workflow"
@@ -106,11 +106,10 @@ func stoppedByClamp(err error, asked, clamped workflow.Limits) bool {
 	if scalars <= 0 {
 		scalars = d.MaxExpandedBytes
 	}
-	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "YAML nodes after alias expansion"):
+	case errors.Is(err, workflow.ErrNodeLimit):
 		return clamped.MaxNodes < nodes
-	case strings.Contains(msg, "bytes of scalars after alias expansion"):
+	case errors.Is(err, workflow.ErrExpandedBytesLimit):
 		return clamped.MaxExpandedBytes < scalars
 	}
 	return false

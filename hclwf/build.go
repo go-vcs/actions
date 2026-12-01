@@ -41,6 +41,13 @@ type builder struct {
 	index    map[*yaml.Node]map[string]*yaml.Node // keys of a mapping, see child
 }
 
+// newBuilder makes the builder of one document. The second fence is as deep as
+// the scan lets a document be: an expression of MaxNesting under the blocks
+// that hold it (scan.go bounds those apart).
+func newBuilder(src []byte, bud *budget, lim Limits) *builder {
+	return &builder{src: src, bud: bud, maxDepth: lim.MaxNesting + maxBlocks}
+}
+
 func (b *builder) errAt(r hcl.Range, f string, a ...any) error {
 	return newError(r.Start.Line, r.Start.Column, fmt.Sprintf(f, a...))
 }

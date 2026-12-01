@@ -1,3 +1,0 @@
-go test fuzz v1
-uint8(1)
-[]byte("{\"data\":\"runner-1\"}")

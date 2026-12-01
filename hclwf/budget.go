@@ -1,6 +1,7 @@
 package hclwf
 
 import (
+	"strings"
 	"time"
 
 	"github.com/go-vcs/actions/workflow"
@@ -92,18 +93,27 @@ func (b *budget) clamp(l workflow.Limits) workflow.Limits {
 	return l
 }
 
-// clampedBelow reports whether clamp lowered a limit the caller (or the
-// defaults) had set: the bound that stops the parse is then the budget's.
-func (b *budget) clampedBelow(asked, clamped workflow.Limits) bool {
+// stoppedByClamp reports whether err is the refusal of a limit that clamp
+// lowered below what the caller (or the defaults) had set: the bound that
+// stopped the parse is then this document's budget, not a limit of the YAML
+// layer.
+func stoppedByClamp(err error, asked, clamped workflow.Limits) bool {
 	d := workflow.DefaultLimits()
-	nodes, bytes := asked.MaxNodes, asked.MaxExpandedBytes
+	nodes, scalars := asked.MaxNodes, asked.MaxExpandedBytes
 	if nodes <= 0 {
 		nodes = d.MaxNodes
 	}
-	if bytes <= 0 {
-		bytes = d.MaxExpandedBytes
+	if scalars <= 0 {
+		scalars = d.MaxExpandedBytes
 	}
-	return clamped.MaxNodes < nodes || clamped.MaxExpandedBytes < bytes
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "YAML nodes after alias expansion"):
+		return clamped.MaxNodes < nodes
+	case strings.Contains(msg, "bytes of scalars after alias expansion"):
+		return clamped.MaxExpandedBytes < scalars
+	}
+	return false
 }
 
 func (b *budget) clock() error {

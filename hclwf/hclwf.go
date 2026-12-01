@@ -17,7 +17,6 @@ package hclwf
 import (
 	"bytes"
 	"fmt"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -129,7 +128,7 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 	cl := bud.clamp(lim.Workflow)
 	w, err = workflow.ParseNode(root, len(data), cl)
 	if err != nil {
-		if bud.clampedBelow(lim.Workflow, cl) && strings.Contains(err.Error(), "after alias expansion") {
+		if stoppedByClamp(err, lim.Workflow, cl) {
 			// the bound that stopped it is this document's work budget, and
 			// HCL has no aliases: do not answer in the words of the YAML layer
 			return nil, bud, newError(0, 0, "work budget exhausted: the strings of the document cost more than its size pays for")

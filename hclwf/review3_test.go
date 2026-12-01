@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/go-vcs/actions/workflow"
 )
 
 func r3Doc(cond string) []byte {
@@ -77,6 +79,47 @@ func TestHeredocCostIsReportedAsTheHCLBound(t *testing.T) {
 	}
 	if refused == 0 {
 		t.Errorf("no size was refused: the test measured nothing")
+	}
+}
+
+// 775 lines of 7 bytes pass the scan and are stopped by the budget clamp of the
+// YAML layer: the one place the old wording came from.
+func TestHeredocStoppedByTheClampIsWordedByHCL(t *testing.T) {
+	data := r3Job("    name = <<EOT\n" + strings.Repeat("aaaaaaa\n", 775) + "EOT\n")
+	_, err := Parse(data, Limits{})
+	if err == nil || !strings.Contains(err.Error(), "work budget exhausted") || strings.Contains(err.Error(), "alias") {
+		t.Fatalf("got %v", err)
+	}
+	// a bound the CALLER set is the YAML layer's, and keeps its words
+	_, err = Parse(r3Job("    name = \"a long enough name\""), Limits{Workflow: workflow.Limits{MaxExpandedBytes: 8}})
+	if err == nil || !strings.Contains(err.Error(), "after alias expansion") {
+		t.Fatalf("a caller's MaxExpandedBytes: %v", err)
+	}
+}
+
+func TestStoppedByClamp(t *testing.T) {
+	yamlNodes := fmt.Errorf("line 1: more than 7 YAML nodes after alias expansion")
+	yamlBytes := fmt.Errorf("line 1: more than 7 bytes of scalars after alias expansion")
+	d := workflow.DefaultLimits()
+	low := workflow.Limits{MaxNodes: 10, MaxExpandedBytes: 10}
+	cases := []struct {
+		name         string
+		err          error
+		asked, clamp workflow.Limits
+		want         bool
+	}{
+		{"nodes clamped", yamlNodes, workflow.Limits{}, low, true},
+		{"nodes asked low", yamlNodes, low, low, false},
+		{"bytes clamped", yamlBytes, workflow.Limits{}, low, true},
+		{"bytes asked low", yamlBytes, low, low, false},
+		{"bytes error, only nodes clamped", yamlBytes, workflow.Limits{}, workflow.Limits{MaxNodes: 10, MaxExpandedBytes: d.MaxExpandedBytes}, false},
+		{"nodes error, only bytes clamped", yamlNodes, workflow.Limits{}, workflow.Limits{MaxNodes: d.MaxNodes, MaxExpandedBytes: 10}, false},
+		{"another error", fmt.Errorf("line 1: unknown key"), workflow.Limits{}, low, false},
+	}
+	for _, c := range cases {
+		if got := stoppedByClamp(c.err, c.asked, c.clamp); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

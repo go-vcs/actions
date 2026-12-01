@@ -1,6 +1,7 @@
 package hclwf
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/hashicorp/hcl/v2"
@@ -174,13 +175,21 @@ func scan(data []byte, max int, bud *budget) (int, string) {
 		return hclsyntax.TokenEOF
 	}
 	charge := func(n int) { top().ops += n; weight += n }
+	// weight is the depth of an EXPRESSION: its frames and operators. A block
+	// is not part of it (blocks have their own counter and bound), or a plain
+	// condition would be refused for the depth of the workflow around it.
 	push := func(k fkind) {
 		stack = append(stack, &frame{kind: k})
-		weight++
+		if k != fBlock {
+			weight++
+		}
 	}
 	pop := func() {
 		f := top()
-		weight -= 1 + f.ops
+		weight -= f.ops
+		if f.kind != fBlock {
+			weight--
+		}
 		stack = stack[:len(stack)-1]
 	}
 	endItem := func() {
@@ -198,7 +207,16 @@ func scan(data []byte, max int, bud *budget) (int, string) {
 	}
 	for i, tk := range toks {
 		t := tk.Type
-		if t == hclsyntax.TokenComment || t == hclsyntax.TokenEOF {
+		if t == hclsyntax.TokenComment {
+			// a # or // comment carries its own line break: no Newline token
+			// follows it, so it ends the item the way a newline does
+			if f := top(); f.nl() && bytes.HasSuffix(tk.Bytes, []byte("\n")) {
+				endItem()
+				prev = hclsyntax.TokenNewline
+			}
+			continue
+		}
+		if t == hclsyntax.TokenEOF {
 			continue
 		}
 		f := top()
@@ -310,7 +328,7 @@ func scan(data []byte, max int, bud *budget) (int, string) {
 			}
 		}
 		if bad == "" && weight > max {
-			refuse(i, "nested deeper than %d", max)
+			refuse(i, "an expression nested deeper than %d", max)
 		}
 		if bad == "" && meld > maxMeld {
 			refuse(i, "string literals too costly for the HCL parser (more than %d MiB of joins)", maxMeld>>20)

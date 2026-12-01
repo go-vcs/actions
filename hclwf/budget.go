@@ -92,6 +92,20 @@ func (b *budget) clamp(l workflow.Limits) workflow.Limits {
 	return l
 }
 
+// clampedBelow reports whether clamp lowered a limit the caller (or the
+// defaults) had set: the bound that stops the parse is then the budget's.
+func (b *budget) clampedBelow(asked, clamped workflow.Limits) bool {
+	d := workflow.DefaultLimits()
+	nodes, bytes := asked.MaxNodes, asked.MaxExpandedBytes
+	if nodes <= 0 {
+		nodes = d.MaxNodes
+	}
+	if bytes <= 0 {
+		bytes = d.MaxExpandedBytes
+	}
+	return clamped.MaxNodes < nodes || clamped.MaxExpandedBytes < bytes
+}
+
 func (b *budget) clock() error {
 	if b.over == nil && b.now().After(b.deadline) {
 		b.over = &Error{Msg: "deadline exceeded"}

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("workflow \"w\" { on \"schedule\" { cron = [\"* * * * *\"] } job \"j\" { runs_on = -1 step { run = \"x\" } } }")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("x = [a ?\nb ?\nc ?\nd ?\ne ?\nf ?\ng ?\nh ?\ni : j : k : l : m : n : o : p]\n")

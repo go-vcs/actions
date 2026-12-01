@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("workflow \"w\" {\n on \"push\" {}\n job \"j\" {\n  runs_on = \"x\"\n  step { run = <<E\n$${a} %%{b} ${x}\nE\n }\n }\n}\n")

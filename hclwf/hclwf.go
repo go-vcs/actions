@@ -118,13 +118,21 @@ func run(data []byte, lim Limits) (w *workflow.Workflow, bud *budget, err error)
 		return nil, bud, diagError(diags)
 	}
 	body := file.Body.(*hclsyntax.Body) // hclsyntax.ParseConfig always returns one; run recovers if it ever did not
-	b := &builder{src: data, bud: bud, maxDepth: lim.MaxNesting}
+	// the second fence is as deep as the scan lets a document be: an expression
+	// of MaxNesting under the blocks that hold it (scan.go bounds those apart)
+	b := &builder{src: data, bud: bud, maxDepth: lim.MaxNesting + maxBlocks}
 	root, err := b.document(body)
 	if err != nil {
 		return nil, bud, err
 	}
-	w, err = workflow.ParseNode(root, len(data), bud.clamp(lim.Workflow))
+	cl := bud.clamp(lim.Workflow)
+	w, err = workflow.ParseNode(root, len(data), cl)
 	if err != nil {
+		if stoppedByClamp(err, lim.Workflow, cl) {
+			// the bound that stopped it is this document's work budget, and
+			// HCL has no aliases: do not answer in the words of the YAML layer
+			return nil, bud, newError(0, 0, "work budget exhausted: the strings of the document cost more than its size pays for")
+		}
 		return nil, bud, err
 	}
 	if err := bud.finish(); err != nil {

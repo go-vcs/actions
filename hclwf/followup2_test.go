@@ -136,6 +136,24 @@ func TestBuilderFence(t *testing.T) {
 	if !ok || !strings.Contains(e.Error(), "nested deeper than 8") {
 		t.Fatalf("the fence did not refuse: %v", got)
 	}
+	// the boundary is exact: this document reaches depth 23, so a fence of 23
+	// admits it and a fence of 22 refuses it (kills a > / >= mutant)
+	walk := func(max int) any {
+		b := newBuilder(data, newBudget(len(data), time.Minute, time.Now), lim)
+		b.maxDepth = max
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			b.document(file.Body.(*hclsyntax.Body))
+		}()
+		return got
+	}
+	if got := walk(23); got != nil {
+		t.Fatalf("a fence of exactly the document's depth refused it: %v", got)
+	}
+	if e, ok := walk(22).(*Error); !ok || !strings.Contains(e.Error(), "nested deeper than 22") {
+		t.Fatalf("a fence one below the document's depth admitted it: %v", e)
+	}
 	// and with the real fence the same walk passes
 	b = newBuilder(data, newBudget(len(data), time.Minute, time.Now), lim)
 	if _, err := b.document(file.Body.(*hclsyntax.Body)); err != nil {

@@ -212,6 +212,11 @@ func TestRevokedRunnerIsUnauthenticated(t *testing.T) {
 // gate's transport) is refused as Unauthenticated, never served.
 func TestDeclareWithoutCallInfoIsUnauthenticated(t *testing.T) {
 	e := newEnv(t, tokenstore.Config{})
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("panicked instead of refusing: %v", p)
+		}
+	}()
 	res, err := New(e.store).Declare(context.Background(), &runnerv1.DeclareRequest{Version: "v"})
 	if res != nil || code(err) != connect.CodeUnauthenticated {
 		t.Fatalf("%v %v", res, err)

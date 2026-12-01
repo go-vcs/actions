@@ -53,8 +53,8 @@ var fuzzTimeouts = []string{"", "5000", "0xff", "-1", "12345678901", strings.Rep
 
 // FuzzPing drives the whole handler with a path, a content type, a content
 // encoding, Connect-Protocol-Version, Connect-Timeout-Ms and arbitrary body
-// bytes. Properties: no panic; the reply is never larger than 4 KiB (the
-// documented bound); the handler never reads more than the body bound; a 200
+// bytes. Properties: no panic; the reply is never larger than replyBound (the
+// documented bound, defined above); the handler never reads more than the body bound; a 200
 // comes only from the runner's own request shape and carries a well-formed
 // response.
 func FuzzPing(f *testing.F) {

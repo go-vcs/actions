@@ -285,10 +285,12 @@ bytes gitea-runner v6.0.1 sends, and (with `GITEA_RUNNER=<binary>`, in
 `runnerproto/tokenstore` and `runnerproto/regsvc` serve `Register` and
 `Declare`: tokens are kept as SHA-256 hashes and compared in constant time; a
 registration token is scoped, expires (1 h by default) and is single use, bar a
-60 s retry of a lost response (same runner, new token); a runner is ephemeral
+60 s retry of a lost response (same runner, new token, refused once the runner
+has declared); a runner that never declares is reclaimed after 1 h; a runner is ephemeral
 unless its token was issued with the persistent opt-in, whatever the runner
 asks for; `Declare` names the runner by its `x-runner-uuid` and
-`x-runner-token` headers only. Register is rate-limited and capped. Fuzz target
+`x-runner-token` headers only. Register is rate-limited (charged by valid
+registration tokens only) and capped. Fuzz target
 `FuzzRegsvc`.
 
 ## `conformance`: against act

@@ -55,6 +55,33 @@ func TestRevokedRunnerIsGoneAndFailsClosed(t *testing.T) {
 	}
 }
 
+// refuses runs f and fails by assertion, not by a crash, when f panics: a
+// removed guard must read as a wrong answer here.
+func refuses(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("%s: panicked instead of refusing: %v", what, p)
+		}
+	}()
+	f()
+}
+
+func TestRotateRefusesUnknownAndEphemeral(t *testing.T) {
+	s, _ := newStore(Config{})
+	r, _, _ := s.Register(RegisterRequest{Name: "a", Token: reg(t, s, "o/r", false)})
+	refuses(t, "rotate ephemeral", func() {
+		if tok, err := s.Rotate(r.UUID); err != ErrUnauthenticated || tok != "" {
+			t.Errorf("ephemeral: %q %v", tok, err)
+		}
+	})
+	refuses(t, "rotate unknown", func() {
+		if tok, err := s.Rotate(strings.Repeat("a", uuidLen)); err != ErrUnauthenticated || tok != "" {
+			t.Errorf("unknown: %q %v", tok, err)
+		}
+	})
+}
+
 func TestAuthenticateAndDeclareRefuseWithTheRightError(t *testing.T) {
 	s, _ := newStore(Config{})
 	r, tok, _ := s.Register(RegisterRequest{Name: "a", Token: reg(t, s, "o/r", false)})
@@ -65,9 +92,11 @@ func TestAuthenticateAndDeclareRefuseWithTheRightError(t *testing.T) {
 		"declare, wrong token":      func() (Runner, error) { return s.Declare(r.UUID, other, "v", nil, nil) },
 		"declare, unknown":          func() (Runner, error) { return s.Declare(strings.Repeat("a", uuidLen), tok, "v", nil, nil) },
 	} {
-		if got, err := call(); err != ErrUnauthenticated || got.UUID != "" {
-			t.Errorf("%s: %+v %v", name, got, err)
-		}
+		refuses(t, name, func() {
+			if got, err := call(); err != ErrUnauthenticated || got.UUID != "" {
+				t.Errorf("%s: %+v %v", name, got, err)
+			}
+		})
 	}
 	if got, err := s.Declare(r.UUID, tok, strings.Repeat("v", MaxVersionBytes+1), nil, nil); err != ErrInvalid || got.UUID != "" {
 		t.Fatalf("oversized version: %+v %v", got, err)

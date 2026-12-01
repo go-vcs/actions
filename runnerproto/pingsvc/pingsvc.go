@@ -17,6 +17,7 @@ package pingsvc
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -91,6 +92,14 @@ func boundedConnect(svc pingv1connect.PingServiceHandler) http.Handler {
 	return http.MaxBytesHandler(mux, MaxRequestBytes+bodyMargin)
 }
 
+// gate refuses everything but the runner's request, with fixed text, before
+// ServeMux (which would redirect an unclean path with a Location echoing it)
+// or connect (which echoes bad header values in its errors) sees it. With it,
+// no reply carries a client-chosen byte: the reply is at most a fixed text.
+//
+// The 431 bounds what is reflected, not memory: net/http has parsed the
+// headers (up to the server's MaxHeaderBytes, 1 MiB by default) before any
+// handler runs. A server that mounts this handler must set MaxHeaderBytes.
 func gate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -99,14 +108,50 @@ func gate(next http.Handler) http.Handler {
 			refuse(w, http.StatusMethodNotAllowed, "unimplemented", "only POST is served")
 		case headerBytes(r) > MaxHeaderBytes:
 			refuse(w, http.StatusRequestHeaderFieldsTooLarge, "resource_exhausted", "request headers too large")
-		case r.Header.Get("Content-Type") != wantContentType:
+		case r.URL.Path != pingv1connect.PingServicePingProcedure || r.URL.RawPath != "" ||
+			r.URL.RawQuery != "" || r.URL.ForceQuery || strings.Contains(r.RequestURI, "?"):
+			refuse(w, http.StatusNotFound, "not_found", "no such procedure")
+		case !single(r, "Content-Type", wantContentType):
 			refuse(w, http.StatusUnsupportedMediaType, "unknown", "only application/proto is served")
-		case r.Header.Get("Content-Encoding") != "" && r.Header.Get("Content-Encoding") != "identity":
+		case len(r.Header.Values("Content-Encoding")) > 1 ||
+			(len(r.Header.Values("Content-Encoding")) == 1 && r.Header.Get("Content-Encoding") != "identity"):
 			refuse(w, http.StatusUnsupportedMediaType, "unimplemented", "compressed requests are not served")
+		case !single(r, "Connect-Protocol-Version", "1"):
+			refuse(w, http.StatusBadRequest, "invalid_argument", "Connect-Protocol-Version must be 1")
+		case !validTimeout(r.Header.Values("Connect-Timeout-Ms")):
+			refuse(w, http.StatusBadRequest, "invalid_argument", "invalid Connect-Timeout-Ms")
 		default:
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+// single reports whether the request carries the header exactly once, with
+// exactly that value.
+func single(r *http.Request, name, want string) bool {
+	vs := r.Header.Values(name)
+	return len(vs) == 1 && vs[0] == want
+}
+
+// validTimeout accepts no Connect-Timeout-Ms, or one of at most ten ASCII
+// digits (the Connect protocol's own limit).
+func validTimeout(vs []string) bool {
+	switch len(vs) {
+	case 0:
+		return true
+	case 1:
+		v := vs[0]
+		if len(v) == 0 || len(v) > 10 {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func headerBytes(r *http.Request) int {

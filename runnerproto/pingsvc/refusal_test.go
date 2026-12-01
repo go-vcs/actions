@@ -278,3 +278,118 @@ func TestHeadersAreBoundedAndNotReflected(t *testing.T) {
 		t.Fatalf("the service ran %d times", n)
 	}
 }
+
+// send sends one request with full control of header multiplicity and no
+// redirect following, and returns the reply and what the service saw.
+func send(t *testing.T, method, path string, hdr http.Header, body io.Reader, length int64) (r reply, calls int32) {
+	t.Helper()
+	var n atomic.Int32
+	srv := httptest.NewServer(newHandler(countingService{&n}))
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = hdr
+	req.ContentLength = length
+	cli := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := cli.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return reply{res.StatusCode, res.Header, b}, n.Load()
+}
+
+func (r reply) size() int {
+	n := len(r.body)
+	for k, vs := range r.header {
+		for _, v := range vs {
+			n += len(k) + len(v)
+		}
+	}
+	return n
+}
+
+func runnerHdr() http.Header {
+	return http.Header{"Content-Type": {"application/proto"}, "Connect-Protocol-Version": {"1"}}
+}
+
+// Nothing the client chose in the URL or in these headers comes back: the
+// documented reply bound (MaxRequestBytes plus a short text) holds.
+func TestReplyBoundCoversPathQueryAndHeaders(t *testing.T) {
+	obs := strings.Repeat("\xff", 7<<10)
+	for _, tc := range []struct {
+		name, path string
+		mut        func(http.Header)
+	}{
+		{"protocol-version 7 KiB", refPath, func(h http.Header) { h.Set("Connect-Protocol-Version", strings.Repeat("A", 7<<10)) }},
+		{"protocol-version 0xff", refPath, func(h http.Header) { h.Set("Connect-Protocol-Version", obs) }},
+		{"timeout 0xff", refPath, func(h http.Header) { h.Set("Connect-Timeout-Ms", obs) }},
+		{"timeout 11 digits", refPath, func(h http.Header) { h.Set("Connect-Timeout-Ms", "12345678901") }},
+		{"timeout negative", refPath, func(h http.Header) { h.Set("Connect-Timeout-Ms", "-1") }},
+		{"unknown method, 200 KiB path", "/ping.v1.PingService/" + strings.Repeat("A", 200<<10), func(http.Header) {}},
+		{"unknown service, 200 KiB path", "/" + strings.Repeat("A", 200<<10), func(http.Header) {}},
+		{"dot-dot path, 200 KiB query", "/x/../ping.v1.PingService/Ping?" + strings.Repeat("A", 200<<10), func(http.Header) {}},
+		{"double slash, 200 KiB query", "//ping.v1.PingService/Ping?" + strings.Repeat("A", 200<<10), func(http.Header) {}},
+		{"200 KiB query on Ping", refPath + "?" + strings.Repeat("A", 200<<10), func(http.Header) {}},
+		{"empty query", refPath + "?", func(http.Header) {}},
+		{"escaped path", "/ping.v1.PingService/%50ing", func(http.Header) {}},
+		{"dot-dot path", "/x/../ping.v1.PingService/Ping", func(http.Header) {}},
+		{"double slash", "//ping.v1.PingService/Ping", func(http.Header) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := runnerHdr()
+			tc.mut(h)
+			r, calls := send(t, "POST", tc.path, h, bytes.NewReader(rawBody), int64(len(rawBody)))
+			if r.status < 400 || calls != 0 {
+				t.Errorf("served: status %d, calls %d", r.status, calls)
+			}
+			if r.header.Get("Location") != "" {
+				t.Errorf("redirect to %d bytes", len(r.header.Get("Location")))
+			}
+			if r.size() > 1<<10 {
+				t.Errorf("reply of %d bytes to a request refused for its shape", r.size())
+			}
+		})
+	}
+}
+
+// Repeated Content-Type, Content-Encoding and Connect-Protocol-Version values
+// are refused, and so is every variant of a single one that is not the
+// runner's. The control proves the same request, once, is served.
+func TestRepeatedAndVariantHeadersAreRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mut    func(http.Header)
+		served bool
+	}{
+		{"control", func(http.Header) {}, true},
+		{"identity", func(h http.Header) { h.Set("Content-Encoding", "identity") }, true},
+		{"timeout digits", func(h http.Header) { h.Set("Connect-Timeout-Ms", "5000") }, true},
+		{"ct charset", func(h http.Header) { h.Set("Content-Type", "application/proto; charset=utf-8") }, false},
+		{"ct upper", func(h http.Header) { h.Set("Content-Type", "Application/Proto") }, false},
+		{"ct twice proto,grpc-web", func(h http.Header) { h["Content-Type"] = []string{"application/proto", "application/grpc-web+proto"} }, false},
+		{"ct twice grpc-web,proto", func(h http.Header) { h["Content-Type"] = []string{"application/grpc-web+proto", "application/proto"} }, false},
+		{"ct twice proto,proto", func(h http.Header) { h["Content-Type"] = []string{"application/proto", "application/proto"} }, false},
+		{"ce Identity", func(h http.Header) { h.Set("Content-Encoding", "Identity") }, false},
+		{"ce identity,gzip (two)", func(h http.Header) { h["Content-Encoding"] = []string{"identity", "gzip"} }, false},
+		{"ce gzip,identity (two)", func(h http.Header) { h["Content-Encoding"] = []string{"gzip", "identity"} }, false},
+		{"ce identity twice", func(h http.Header) { h["Content-Encoding"] = []string{"identity", "identity"} }, false},
+		{"ce empty then gzip", func(h http.Header) { h["Content-Encoding"] = []string{"", "gzip"} }, false},
+		{"protocol version twice", func(h http.Header) { h["Connect-Protocol-Version"] = []string{"1", "2"} }, false},
+		{"protocol version 2", func(h http.Header) { h.Set("Connect-Protocol-Version", "2") }, false},
+		{"no protocol version", func(h http.Header) { h.Del("Connect-Protocol-Version") }, false},
+		{"timeout twice", func(h http.Header) { h["Connect-Timeout-Ms"] = []string{"1", "2"} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := runnerHdr()
+			tc.mut(h)
+			r, calls := send(t, "POST", refPath, h, bytes.NewReader(rawBody), int64(len(rawBody)))
+			if got := r.status == 200 && calls == 1; got != tc.served {
+				t.Errorf("served=%v (status %d, calls %d), want %v", got, r.status, calls, tc.served)
+			}
+		})
+	}
+}

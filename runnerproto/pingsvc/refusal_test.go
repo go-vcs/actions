@@ -393,3 +393,33 @@ func TestRepeatedAndVariantHeadersAreRefused(t *testing.T) {
 		})
 	}
 }
+
+// The gate, not connect, refuses a malformed Connect-Timeout-Ms: its fixed
+// text is the observable, so each rule of validTimeout is held by a case.
+func TestTimeoutIsValidatedByTheGate(t *testing.T) {
+	for _, tc := range []struct {
+		value  string
+		served bool
+	}{
+		{"5000", true},
+		{"9999999999", true}, // ten digits: the protocol's limit
+		{"12345678901", false},
+		{"", false},
+		{"12a4", false},
+		{"/", false}, // the byte before '0'
+		{":", false}, // the byte after '9'
+		{"-1", false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			h := runnerHdr()
+			h.Set("Connect-Timeout-Ms", tc.value)
+			r, calls := send(t, "POST", refPath, h, bytes.NewReader(rawBody), int64(len(rawBody)))
+			if got := r.status == 200 && calls == 1; got != tc.served {
+				t.Fatalf("served=%v (status %d), want %v", got, r.status, tc.served)
+			}
+			if !tc.served && !bytes.Contains(r.body, []byte("invalid Connect-Timeout-Ms")) {
+				t.Errorf("refused by connect, not by the gate: %s", r.body)
+			}
+		})
+	}
+}

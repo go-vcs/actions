@@ -13,7 +13,10 @@ import (
 // "internal error" is a recovered panic, a refusal by accident.
 func refused(t *testing.T, src string) {
 	t.Helper()
-	w, err := Parse([]byte(ml(src)), Limits{})
+	// "matrix.x" stands for an expression in the position; it is replaced by
+	// one that is refused wherever it is read (expressions are lowered at
+	// every position, lower_test.go), so a refusal here is the position's
+	w, err := Parse([]byte(ml(strings.ReplaceAll(src, "matrix.x", "a ? b : c"))), Limits{})
 	if err == nil {
 		t.Fatalf("accepted: %#v", w)
 	}
@@ -26,10 +29,11 @@ func refused(t *testing.T, src string) {
 	// the refusal must be the one written for the position, not a later one
 	// that happens to catch the same document
 	for marker, want := range map[string]string{
-		"matrix.x":    "not supported",
+		"matrix.x":    "outside the allowed subset", // the scan refuses ?: before any position is read
 		"(a) =":       "object key",
 		"a${b}":       "object key",
-		"[[matrix.x]": "not supported",
+		"[[matrix.x]": "outside the allowed subset",
+		"$${{ v }}":   "would be read as an expression",
 	} {
 		if strings.Contains(src, marker) && !strings.Contains(err.Error(), want) {
 			t.Fatalf("a document with %q is refused with %q, want a message with %q", marker, err, want)
@@ -136,10 +140,15 @@ func TestEveryPositionRefuses(t *testing.T) {
 		"strategy nested":    inWorkflow(`strategy { matrix = [[matrix.x]] }`),
 		"strategy fail_fast": inWorkflow(`strategy { fail_fast = matrix.x }`),
 		// step
+		"cron item ${{":      wf(`on "schedule" { cron = ["$${{ v }}"] }`),
+		"list item ${{":      wf(`on "workflow_dispatch" { input "i" { options = ["a", "$${{ v }}"] } }`),
+		"map value ${{":      inWorkflow(`env = { A = "$${{ v }}" }`),
+		"matrix value ${{":   inWorkflow(`strategy { matrix = { os = ["a"], x = ["$${{ v }}"] } }`),
+		"matrix nested ${{":  inWorkflow(`strategy { matrix = { x = { y = "$${{ v }}" } } }`),
+		"template ${{ mixed": inWorkflow(`step { run = "$${{ v }} ${github.ref}" }`),
 		"step labels":        inWorkflow(`step "a" "b" { run = "x" }`),
 		"step label ${{":     inWorkflow(`step "$${{ x }}" { run = "x" }`),
 		"step nonlit":        inWorkflow(`step { run = matrix.x }`),
-		"step interp":        inWorkflow(`step { run = "a ${matrix.x}" }`),
 		"step ${{":           inWorkflow(`step { run = "echo $${{ x }}" }`),
 		"step unknown":       inWorkflow(`step { nope = 1 }`),
 		"step unknown block": inWorkflow(`step { nope {} }`),

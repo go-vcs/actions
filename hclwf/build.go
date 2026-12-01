@@ -36,6 +36,7 @@ type builder struct {
 	bud      *budget
 	depth    int
 	maxDepth int
+	cur      hcl.Range                            // the expression being lowered, for a constructor's refusal
 	index    map[*yaml.Node]map[string]*yaml.Node // keys of a mapping, see child
 }
 
@@ -380,25 +381,12 @@ func literalString(t *hclsyntax.TemplateExpr) (string, bool) {
 	return sb.String(), true
 }
 
-// native is where an expression that is not a literal is lowered; see lower.go.
-func (b *builder) native(e hclsyntax.Expression) (*yaml.Node, error) {
-	return nil, b.errAt(e.Range(), "expressions are not supported in this position yet")
-}
-
 // scalar reads a string, number, bool or null literal.
 func (b *builder) scalar(e hclsyntax.Expression) (*yaml.Node, error) {
 	b.must(1)
 	switch e := e.(type) {
 	case *hclsyntax.LiteralValueExpr:
 		return b.literal(e), nil
-	case *hclsyntax.TemplateExpr:
-		if s, ok := literalString(e); ok {
-			if strings.Contains(s, "${{") {
-				return nil, b.errAt(e.Range(), "a literal \"${{\" would be read as an expression by the workflow model; write the expression natively")
-			}
-			b.must(len(s))
-			return str(s, e.Range()), nil
-		}
 	case *hclsyntax.UnaryOpExpr:
 		if e.Op == hclsyntax.OpNegate {
 			if l, ok := e.Val.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type() == cty.Number && !l.Val.IsNull() {
@@ -442,6 +430,14 @@ func (b *builder) literal(l *hclsyntax.LiteralValueExpr) *yaml.Node {
 func (b *builder) condition(e hclsyntax.Expression) (*yaml.Node, error) {
 	if l, ok := e.(*hclsyntax.LiteralValueExpr); ok && !l.Val.IsNull() && l.Val.Type() == cty.Bool {
 		return b.literal(l), nil
+	}
+	if t, ok := e.(*hclsyntax.TemplateExpr); ok {
+		if _, lit := literalString(t); lit {
+			return nil, b.errAt(e.Range(), "a condition is an expression or a bool, not a string")
+		}
+	}
+	if l, ok := e.(*hclsyntax.LiteralValueExpr); ok && l.Val.IsNull() {
+		return nil, b.errAt(e.Range(), "a condition is an expression or a bool, not null")
 	}
 	return b.native(e)
 }

@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"strings"
 	"testing"
 
+	"github.com/go-vcs/actions/expr"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 )
@@ -49,6 +51,7 @@ func FuzzParse(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte("workflow \"w\" {\n on \"push\" {}\n job \"j\" {\n  runs_on = \"x\"\n  step { run = \"a $${b} %%{c}\" }\n }\n}\n"))
+	f.Add([]byte("workflow \"w\" {\n on \"push\" {}\n job \"j\" {\n  runs_on = \"x\"\n  if = !cancelled() && needs.build-linux.result == \"ok\"\n  env = { A = \"v-${github.run_id} $${HOME}\" }\n  step { run = \"x\" }\n }\n}\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		w, bud, err := run(data, Limits{})
 		if err != nil {
@@ -66,6 +69,34 @@ func FuzzParse(f *testing.F) {
 		w2, err := Parse(data, Limits{})
 		if err != nil || !reflect.DeepEqual(w, w2) {
 			t.Fatalf("second parse differs: %v", err)
+		}
+	})
+}
+
+// FuzzLower: an arbitrary expression is lowered or refused, never a panic other
+// than the walk's own refusal, and whatever is lowered is text that expr reads.
+func FuzzLower(f *testing.F) {
+	for _, s := range []string{
+		`a`, `a.b-c[0]`, `!a && (b || c)`, `"x${a}y"`, `"$${a}"`, `f(a, "b")`,
+		`a[*].b`, `a ? b : c`, `[for x in y : x]`, `1 + 2`, `-1`, `"%{ if a }b%{ endif }"`,
+		`contains(github.ref, "it's")`, `"{0}${a}"`,
+		`(!a).b`, `(a[*].b)[0]`, `a.*.b[0]`, `a[1e30000000]`, `(1).e5`,
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, src string) {
+		if len(src) > 4096 {
+			return
+		}
+		text, err := lowered(src)
+		if err != nil {
+			if strings.Contains(err.Error(), "internal") {
+				t.Fatal(err)
+			}
+			return
+		}
+		if _, err := expr.Parse(text, expr.Limits{}); err != nil {
+			t.Fatalf("lowered %q to %q, which expr refuses: %v", src, text, err)
 		}
 	})
 }

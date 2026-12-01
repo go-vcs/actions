@@ -208,14 +208,32 @@ func TestRevokedRunnerIsUnauthenticated(t *testing.T) {
 	}
 }
 
+// A Declare that reaches the handler without call info (not through the
+// gate's transport) is refused as Unauthenticated, never served.
+func TestDeclareWithoutCallInfoIsUnauthenticated(t *testing.T) {
+	e := newEnv(t, tokenstore.Config{})
+	res, err := New(e.store).Declare(context.Background(), &runnerv1.DeclareRequest{Version: "v"})
+	if res != nil || code(err) != connect.CodeUnauthenticated {
+		t.Fatalf("%v %v", res, err)
+	}
+}
+
 func TestRateLimitOverTheWire(t *testing.T) {
 	e := newEnv(t, tokenstore.Config{RegisterBurst: 2, RegisterPerSec: 1})
+	tok := e.issue(t, false)
 	var last error
-	for i := 0; i < 4; i++ {
-		_, last = e.cli("", "").Register(t.Context(), &runnerv1.RegisterRequest{Name: "a", Token: strings.Repeat("0", 64)})
+	for i := 0; i < 4; i++ { // a valid token and no name: charged, refused, not consumed
+		_, last = e.cli("", "").Register(t.Context(), &runnerv1.RegisterRequest{Token: tok})
 	}
 	if code(last) != connect.CodeResourceExhausted {
 		t.Fatalf("%v", last)
+	}
+	// garbage is not charged: it stays Unauthenticated however often it comes
+	for i := 0; i < 10; i++ {
+		_, err := e.cli("", "").Register(t.Context(), &runnerv1.RegisterRequest{Name: "a", Token: strings.Repeat("0", 64)})
+		if code(err) != connect.CodeUnauthenticated {
+			t.Fatalf("garbage %d: %v", i, err)
+		}
 	}
 }
 

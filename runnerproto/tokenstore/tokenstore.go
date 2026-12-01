@@ -70,6 +70,7 @@ type Config struct {
 	DefaultTTL     time.Duration // registration token lifetime when none is asked: 1h
 	MaxTTL         time.Duration // longest lifetime an admin may ask for: 24h
 	RetryWindow    time.Duration // a lost Register response may be retried this long: 60s
+	PendingTTL     time.Duration // a registered runner that has not declared is reclaimed after: 1h
 	MaxPending     int           // registered, not yet declared runners per scope: 64
 	MaxRunners     int           // live runners in all: 4096
 	MaxRegTokens   int           // unexpired, unused registration tokens in all: 4096
@@ -97,6 +98,7 @@ func (c Config) withDefaults() Config {
 	defd(&c.DefaultTTL, time.Hour)
 	defd(&c.MaxTTL, 24*time.Hour)
 	defd(&c.RetryWindow, 60*time.Second)
+	defd(&c.PendingTTL, time.Hour)
 	def(&c.MaxPending, 64)
 	def(&c.MaxRunners, 4096)
 	def(&c.MaxRegTokens, 4096)
@@ -140,7 +142,6 @@ type Runner struct {
 type runner struct {
 	Runner
 	tokenHash hash
-	revoked   bool
 }
 
 // Store is the token store. Create one with New.
@@ -233,7 +234,11 @@ func validText(s string, max int) bool {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case r < 0x20, r >= 0x7f && r <= 0x9f, // C0, DEL, C1
+			r == 0x2028, r == 0x2029, // line and paragraph separators
+			r >= 0x202a && r <= 0x202e, // bidi embeddings and overrides
+			r >= 0x2066 && r <= 0x2069: // bidi isolates
 			return false
 		}
 	}
@@ -283,13 +288,17 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.cfg.Now()
-	if !s.allow(now) {
-		return Runner{}, "", ErrRate
-	}
+	// The token is validated BEFORE the rate limiter is charged: the limiter
+	// protects the work done for a valid token, and a caller with no credential
+	// must not be able to drain it for the holders of one. The lookup is by the
+	// hash of the presented value, so its time depends on nothing secret.
 	h := hashOf(req.Token)
 	reg, ok := s.regs[h]
 	if !ok || !equal(reg.hash, h) || !now.Before(reg.expires) {
 		return Runner{}, "", ErrUnauthenticated
+	}
+	if !s.allow(now) {
+		return Runner{}, "", ErrRate
 	}
 	if req.Name == "" || !validText(req.Name, MaxNameBytes) || !validText(req.Version, MaxVersionBytes) ||
 		!validList(req.Labels, MaxLabels, MaxLabelBytes) || !validList(req.Caps, MaxCapabilities, MaxCapabilityLen) {
@@ -297,7 +306,9 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	}
 	if reg.used {
 		r := s.runners[reg.runnerUUID]
-		if r == nil || r.revoked || reg.name != req.Name || now.Sub(reg.usedAt) > s.cfg.RetryWindow {
+		// Once the runner has Declared its first response provably arrived, so
+		// the retry exception is closed.
+		if r == nil || r.Declared || reg.name != req.Name || now.Sub(reg.usedAt) > s.cfg.RetryWindow {
 			return Runner{}, "", ErrUnauthenticated
 		}
 		tok, err := s.newToken()
@@ -307,12 +318,17 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 		r.tokenHash = hashOf(tok)
 		return r.Runner.clone(), tok, nil
 	}
+	for id, r := range s.runners { // reclaim runners that never declared in time
+		if s.pendingExpired(r, now) {
+			delete(s.runners, id)
+		}
+	}
 	if len(s.runners) >= s.cfg.MaxRunners {
 		return Runner{}, "", ErrLimit
 	}
 	pending := 0
 	for _, r := range s.runners {
-		if r.Scope != reg.scope || r.revoked {
+		if r.Scope != reg.scope {
 			continue
 		}
 		if r.Name == req.Name {
@@ -358,6 +374,11 @@ func (r Runner) clone() Runner {
 // hit costs.
 var dummy hash
 
+// pendingExpired: a runner registered and never declared within PendingTTL.
+func (s *Store) pendingExpired(r *runner, now time.Time) bool {
+	return !r.Declared && now.Sub(r.Registered) > s.cfg.PendingTTL
+}
+
 func (s *Store) auth(uuid, token string) (*runner, error) {
 	if len(uuid) != uuidLen || len(token) != tokenHexLen {
 		return nil, ErrUnauthenticated
@@ -368,7 +389,12 @@ func (s *Store) auth(uuid, token string) (*runner, error) {
 	if r != nil {
 		want = r.tokenHash
 	}
-	if !equal(want, h) || r == nil || r.revoked {
+	// A revoked or reclaimed runner is not in the map, so it fails closed here.
+	if !equal(want, h) || r == nil {
+		return nil, ErrUnauthenticated
+	}
+	if s.pendingExpired(r, s.cfg.Now()) {
+		delete(s.runners, uuid)
 		return nil, ErrUnauthenticated
 	}
 	return r, nil
@@ -413,8 +439,8 @@ func (s *Store) Declare(uuid, token, version string, labels, caps []string) (Run
 func (s *Store) TaskEnded(uuid string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r := s.runners[uuid]; r != nil && r.Ephemeral && !r.revoked {
-		r.revoked = true
+	if r := s.runners[uuid]; r != nil && r.Ephemeral {
+		delete(s.runners, uuid) // gone, so it no longer counts against MaxRunners and its token fails closed
 		return true
 	}
 	return false
@@ -424,8 +450,8 @@ func (s *Store) TaskEnded(uuid string) bool {
 func (s *Store) Revoke(uuid string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r := s.runners[uuid]; r != nil && !r.revoked {
-		r.revoked = true
+	if _, ok := s.runners[uuid]; ok {
+		delete(s.runners, uuid)
 		return true
 	}
 	return false
@@ -441,7 +467,7 @@ func (s *Store) Rotate(uuid string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.runners[uuid]
-	if r == nil || r.revoked || r.Ephemeral {
+	if r == nil || r.Ephemeral {
 		return "", ErrUnauthenticated
 	}
 	r.tokenHash = hashOf(tok)
@@ -452,10 +478,5 @@ func (s *Store) Rotate(uuid string) (string, error) {
 func (s *Store) Len() (runners, regTokens int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, r := range s.runners {
-		if !r.revoked {
-			runners++
-		}
-	}
-	return runners, len(s.regs)
+	return len(s.runners), len(s.regs)
 }

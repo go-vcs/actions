@@ -1,0 +1,2 @@
+go test fuzz v1
+string("name: \"${{ 1 }}\"\non:\n  schedule:\n    - cron: \"0 0 * * *\"\njobs:\n  j:\n    runs-on: [a, b]\n    environment:\n      name: prod\n    steps:\n      - run: |\n          echo ${{ github.ref }}\n          echo \"%{ if }\"\n          EOT\n")

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("on: push\njobs:\n  a:\n    runs-on: x\n    if: ${{ (!github.x).y }}\n    steps:\n      - run: x\n")

@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -16,11 +17,55 @@ func Canonical(n Node) string {
 	return f.sb.String()
 }
 
+// FormatHCL prints n as an HCL expression that reads back as the same tree
+// once HCL's own front end has lowered it. quote writes a string as an HCL
+// quoted string, escapes included; the caller owns HCL's string rules. A value
+// HCL cannot spell is an error: NaN and the infinities (in HCL they are
+// variables, or a unary minus on one).
+func FormatHCL(n Node, quote func(string) string) (string, error) {
+	f := &formatter{quote: quote, hcl: true}
+	f.node(n)
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.sb.String(), nil
+}
+
+// IsLiteral reports whether n is a literal (a string, number, bool or null):
+// its HCL text, written bare, would be that literal and not an expression.
+func IsLiteral(n Node) bool {
+	_, ok := n.(litNode)
+	return ok
+}
+
+// Each calls fn for every part of the template in order: the text of a literal
+// part with a nil node, or the parsed node of an expression part.
+func (t *Template) Each(fn func(lit string, n Node)) {
+	for _, p := range t.parts {
+		fn(p.lit, p.node)
+	}
+}
+
+// Canonical prints the template with every expression in canonical form.
+func (t *Template) Canonical() string {
+	var sb strings.Builder
+	for _, p := range t.parts {
+		if p.node == nil {
+			sb.WriteString(p.lit)
+			continue
+		}
+		sb.WriteString("${{ " + Canonical(p.node) + " }}")
+	}
+	return sb.String()
+}
+
 func quoteExpr(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 type formatter struct {
 	sb    strings.Builder
 	quote func(string) string
+	hcl   bool
+	err   error
 }
 
 func (f *formatter) node(n Node) {
@@ -106,14 +151,21 @@ func (f *formatter) lit(v any) {
 func (f *formatter) number(v float64) {
 	switch {
 	case math.IsNaN(v):
-		f.sb.WriteString("NaN")
+		f.nonFinite("NaN")
 	case math.IsInf(v, 1):
-		f.sb.WriteString("Infinity")
+		f.nonFinite("Infinity")
 	case math.IsInf(v, -1):
-		f.sb.WriteString("-Infinity")
+		f.nonFinite("-Infinity")
 	case v != 0 && (math.Abs(v) >= 1e21 || math.Abs(v) < 1e-6):
 		f.sb.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
 	default:
 		f.sb.WriteString(strconv.FormatFloat(v, 'f', -1, 64))
 	}
+}
+
+func (f *formatter) nonFinite(s string) {
+	if f.hcl {
+		f.err = errors.New("expression: " + s + " cannot be written in HCL")
+	}
+	f.sb.WriteString(s)
 }

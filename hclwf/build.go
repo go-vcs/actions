@@ -430,6 +430,12 @@ func (b *builder) literal(l *hclsyntax.LiteralValueExpr) *yaml.Node {
 	case l.Val.Type() == cty.Number:
 		// the spelling of the source, not the value: 1.10 stays 1.10
 		text := string(b.src[r.Start.Byte:r.End.Byte])
+		// HCL reads 010 as the decimal ten, and so does the matrix (lower.go):
+		// the zeros are not part of the number, or YAML's int rules would read
+		// them as something else
+		for len(text) > 1 && text[0] == '0' && text[1] >= '0' && text[1] <= '9' {
+			text = text[1:]
+		}
 		tag := "!!int"
 		if strings.ContainsAny(text, ".eE") {
 			tag = "!!float"

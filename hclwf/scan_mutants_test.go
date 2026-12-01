@@ -82,10 +82,10 @@ func TestStepAfterAnOperandWeighs(t *testing.T) {
 		name, val string
 		heavy     int // the lowest max that accepts it
 	}{
-		{"paren", "(a).b[0]", 4},
-		{"index", "a[0].b[0]", 5},
-		{"string", `"q".b[0]`, 4},
-		{"names only", "a.b.c[0]", 3},
+		{"paren", "(a).b[0]", 3},
+		{"index", "a[0].b[0]", 4},
+		{"string", `"q".b[0]`, 3},
+		{"names only", "a.b.c[0]", 2},
 	} {
 		if why := refusal(wrap(c.val), c.heavy); why != "" {
 			t.Errorf("%s: refused at %d: %q", c.name, c.heavy, why)

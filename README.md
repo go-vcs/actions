@@ -19,10 +19,71 @@ server is not started.
 | Part | State |
 | --- | --- |
 | `expr`, the `${{ }}` expression evaluator | available (one work budget per template, counted in bytes; per-tenant caps on `hashFiles`) |
-| `workflow`, the workflow YAML parser | available |
+| `hclwf`, the native HCL workflow format | available (the format of go-vcs) |
+| `convert` and `cmd/wfconvert`, GitHub Actions YAML to HCL | available (round trip verified) |
+| `workflow`, the workflow YAML parser | available, import only |
 | the planner, `plan` (triggers, path filters, matrix, `needs`) | available |
 | conformance suite (`conformance/`, against act v0.2.99) | available |
 | gitea-runner protocol server | not started |
+
+## Workflow format: HCL is native, YAML is import only
+
+The workflow format of go-vcs is **HCL**, read by `github.com/go-vcs/actions/hclwf`
+(`github.com/hashicorp/hcl/v2`, wrapped with bounds on size, depth and work).
+GitHub Actions YAML is never offered as the go-vcs format: `workflow` reads it
+so that an existing workflow can be brought in, and `wfconvert` writes it as
+HCL.
+
+```hcl
+workflow "ci" {
+  on "push" {
+    branches = ["main"]
+  }
+
+  job "test" {
+    runs_on = ["ubuntu-latest"]
+
+    step {
+      uses = "actions/checkout@v4"
+    }
+
+    step "build" {
+      run = "go test ./..."
+      if  = github.ref == "refs/heads/main"
+    }
+  }
+}
+```
+
+In HCL an expression is written as HCL (`github.ref == "refs/heads/main"`,
+`"${matrix.go}"` inside a string), not between `${{ }}`. Attribute names use
+underscores for the dashes of the YAML keys (`runs_on`, `timeout_minutes`).
+
+The HCL read is an **allow-list**: before `hclsyntax` parses anything, the
+tokens are checked, and only this subset is read. Names, numbers, strings with
+`${ }` interpolation, `.name`, `[key]` and `.*` steps, `!`, a minus before a
+number, the comparisons `== != < <= > >=`, `&&`, `||`, parentheses, function
+calls, lists and objects, and a heredoc as a whole attribute value. Refused,
+with the line and never the text: arithmetic, `?:`, `for` expressions, `[*]`,
+`%{ }` directives, `=>`, `...`, `::`, chains of unary operators, strings or
+blocks nested deeper than 4 or 6, a heredoc inside another construct, more
+than 32768 tokens, and anything else. An expression is lowered to the nodes of
+the `expr` evaluator, not to text, and is accepted only if the text printed
+for it reads back as the same tree.
+
+```
+go run github.com/go-vcs/actions/cmd/wfconvert [-o ci.hcl [--force]] [ci.yml]
+```
+
+`wfconvert` reads a file or standard input. Before it writes anything it parses
+its own output and compares the workflow model of the HCL with the one of the
+YAML (expressions in canonical form): a workflow that cannot be written exactly
+is refused, with the place and the key but never a value, instead of being
+approximated. Comments and the layout of the YAML are not carried over. Not
+convertible today: `workflow_call` `outputs` and `secrets` (the YAML parser
+drops them too), a `$` just before an interpolation inside a literal, and YAML
+merge keys. 402 of the 403 real workflows of the conformance corpus convert;
+the other nests deeper than the 64 levels HCL workflows accept.
 
 ## Measured cost of the planner
 

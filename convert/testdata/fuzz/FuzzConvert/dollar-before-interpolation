@@ -1,0 +1,2 @@
+go test fuzz v1
+string("name: x\non: push\njobs:\n  j:\n    runs-on: a\n    steps:\n      - run: \"echo $${{ github.sha }}\"\n")

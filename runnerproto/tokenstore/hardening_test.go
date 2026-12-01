@@ -137,6 +137,146 @@ func TestExpiredAndUsedTokensDoNotChargeTheLimiter(t *testing.T) {
 	}
 }
 
+func TestOneTenantsTokenCannotStarveOtherScopes(t *testing.T) {
+	s, c := newStore(Config{})
+	mallory := reg(t, s, "mallory/repo", false)
+	victim := reg(t, s, "victim/repo", false)
+	for sec := 0; sec < 60; sec++ {
+		c.advance(time.Second)
+		for i := 0; i < 50; i++ { // a valid token with an empty name, refused before any charge
+			if _, _, err := s.Register(RegisterRequest{Name: "", Token: mallory}); err != ErrInvalid {
+				t.Fatalf("drain: %v", err)
+			}
+		}
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "legit", Token: victim}); err != nil {
+		t.Fatalf("another scope's token drained the limiter: %v", err)
+	}
+}
+
+func TestOneScopeCannotSpendAnotherScopesBucket(t *testing.T) {
+	s, _ := newStore(Config{RegisterBurst: 2, RegisterPerSec: 1})
+	for i := 0; i < 2; i++ {
+		if _, _, err := s.Register(RegisterRequest{Name: fmt.Sprintf("m-%d", i), Token: reg(t, s, "mallory/repo", true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "m-2", Token: reg(t, s, "mallory/repo", true)}); err != ErrRate {
+		t.Fatalf("mallory's third: %v", err)
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "v", Token: reg(t, s, "victim/repo", true)}); err != nil {
+		t.Fatalf("victim shares mallory's bucket: %v", err)
+	}
+}
+
+func TestConsumedTokenReplaysDoNotChargeTheLimiter(t *testing.T) {
+	s, c := newStore(Config{})
+	used := reg(t, s, "mallory/repo", false)
+	victim := reg(t, s, "victim/repo", false)
+	if _, _, err := s.Register(RegisterRequest{Name: "m", Token: used}); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(30 * time.Second) // inside the retry window: other names are refused
+	for i := 0; i < 50; i++ {
+		if _, _, err := s.Register(RegisterRequest{Name: "other", Token: used}); err != ErrUnauthenticated {
+			t.Fatalf("replay %d: %v", i, err)
+		}
+	}
+	c.advance(5 * time.Minute) // past the window
+	for i := 0; i < 50; i++ {
+		if _, _, err := s.Register(RegisterRequest{Name: "m", Token: used}); err != ErrUnauthenticated {
+			t.Fatalf("late replay %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 20; i++ { // mallory's own scope is intact too
+		if _, _, err := s.Register(RegisterRequest{Name: fmt.Sprintf("z-%d", i), Token: reg(t, s, "mallory/repo", true)}); err != nil {
+			t.Fatalf("own scope drained by replays: %d %v", i, err)
+		}
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "legit", Token: victim}); err != nil {
+		t.Fatalf("replays of a consumed token emptied a bucket: %v", err)
+	}
+}
+
+func TestRetryOfAReclaimedPendingRunnerIsRefused(t *testing.T) {
+	s, c := newStore(Config{PendingTTL: 10 * time.Second})
+	tok := reg(t, s, "o/r", false)
+	if _, _, err := s.Register(RegisterRequest{Name: "ci", Token: tok}); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(30 * time.Second) // inside RetryWindow (60 s), past PendingTTL
+	if _, nt, err := s.Register(RegisterRequest{Name: "ci", Token: tok}); err != ErrUnauthenticated || nt != "" {
+		t.Fatalf("retry past PendingTTL: %q %v", nt, err)
+	}
+}
+
+func TestRetryChargesTheScopeLimiter(t *testing.T) {
+	s, _ := newStore(Config{RegisterBurst: 2, RegisterPerSec: 1})
+	tok := reg(t, s, "o/r", false)
+	if _, _, err := s.Register(RegisterRequest{Name: "ci", Token: tok}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "ci", Token: tok}); err != nil {
+		t.Fatalf("first retry: %v", err)
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "ci", Token: tok}); err != ErrRate {
+		t.Fatalf("a retry storm is not limited: %v", err)
+	}
+}
+
+func TestRevokeRegistrationToken(t *testing.T) {
+	s, _ := newStore(Config{})
+	tok := reg(t, s, "o/r", false)
+	if s.RevokeRegistrationToken("short") || s.RevokeRegistrationToken(strings.Repeat("0", tokenHexLen)) {
+		t.Fatal("an unknown token was revoked")
+	}
+	if !s.RevokeRegistrationToken(tok) || s.RevokeRegistrationToken(tok) {
+		t.Fatal("revoke is once")
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "a", Token: tok}); err != ErrUnauthenticated {
+		t.Fatalf("revoked token registered: %v", err)
+	}
+	used := reg(t, s, "o/r", false)
+	if _, _, err := s.Register(RegisterRequest{Name: "b", Token: used}); err != nil {
+		t.Fatal(err)
+	}
+	if s.RevokeRegistrationToken(used) {
+		t.Fatal("a used token was withdrawn (its runner is revoked with Revoke)")
+	}
+}
+
+func TestRevokeOfAMalformedRegistrationTokenTakesNoLock(t *testing.T) {
+	s, _ := newStore(Config{})
+	s.mu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- s.RevokeRegistrationToken("short") }()
+	select {
+	case got := <-done:
+		s.mu.Unlock()
+		if got {
+			t.Fatal("a malformed token was revoked")
+		}
+	case <-time.After(2 * time.Second):
+		s.mu.Unlock()
+		<-done
+		t.Fatal("a malformed token waited for the store's lock")
+	}
+}
+
+func TestIdleLimiterBucketsArePruned(t *testing.T) {
+	s, c := newStore(Config{})
+	for i := 0; i < 5; i++ {
+		if _, _, err := s.Register(RegisterRequest{Name: "a", Token: reg(t, s, fmt.Sprintf("o/r%d", i), true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.advance(time.Minute)
+	reg(t, s, "o/x", false)
+	if n := len(s.buckets); n != 0 {
+		t.Fatalf("%d refilled buckets kept", n)
+	}
+}
+
 func TestRetryIsRefusedOnceTheRunnerDeclared(t *testing.T) {
 	s, c := newStore(Config{})
 	tok := reg(t, s, "o/r", false)

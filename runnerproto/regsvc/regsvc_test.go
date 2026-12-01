@@ -225,10 +225,9 @@ func TestDeclareWithoutCallInfoIsUnauthenticated(t *testing.T) {
 
 func TestRateLimitOverTheWire(t *testing.T) {
 	e := newEnv(t, tokenstore.Config{RegisterBurst: 2, RegisterPerSec: 1})
-	tok := e.issue(t, false)
 	var last error
-	for i := 0; i < 4; i++ { // a valid token and no name: charged, refused, not consumed
-		_, last = e.cli("", "").Register(t.Context(), &runnerv1.RegisterRequest{Token: tok})
+	for i := 0; i < 4; i++ { // fresh valid tokens: the third is over the burst of 2
+		_, last = e.cli("", "").Register(t.Context(), &runnerv1.RegisterRequest{Name: string(rune('a' + i)), Token: e.issue(t, true)})
 	}
 	if code(last) != connect.CodeResourceExhausted {
 		t.Fatalf("%v", last)

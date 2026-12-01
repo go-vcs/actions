@@ -430,32 +430,36 @@ func TestUsedTokensArePurgedAfterTheWindow(t *testing.T) {
 
 func TestRegisterRateLimit(t *testing.T) {
 	s, c := newStore(Config{RegisterBurst: 3, RegisterPerSec: 2})
-	// The limiter is charged by VALID tokens only; an empty name is refused
-	// after the charge and leaves the token unused.
-	bad := RegisterRequest{Name: "", Token: reg(t, s, "o/r", false)}
+	// The limiter is per scope and charged by registrations that would
+	// succeed, each with a fresh token and a new name.
+	n := 0
+	try := func() error {
+		n++
+		_, _, err := s.Register(RegisterRequest{Name: fmt.Sprintf("r-%d", n), Token: reg(t, s, "o/r", true)})
+		return err
+	}
 	for i := 0; i < 3; i++ {
-		if _, _, err := s.Register(bad); !errors.Is(err, ErrInvalid) {
+		if err := try(); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}
-	if _, _, err := s.Register(bad); !errors.Is(err, ErrRate) {
+	if err := try(); !errors.Is(err, ErrRate) {
 		t.Fatalf("over the burst: %v", err)
 	}
 	c.advance(500 * time.Millisecond) // one token
-	if _, _, err := s.Register(bad); !errors.Is(err, ErrInvalid) {
+	if err := try(); err != nil {
 		t.Fatalf("after 0.5s: %v", err)
 	}
-	if _, _, err := s.Register(bad); !errors.Is(err, ErrRate) {
+	if err := try(); !errors.Is(err, ErrRate) {
 		t.Fatalf("one token only: %v", err)
 	}
-	c.advance(time.Hour)                // refill is capped at the burst
-	bad.Token = reg(t, s, "o/r", false) // the first token has expired
+	c.advance(time.Hour) // refill is capped at the burst
 	for i := 0; i < 3; i++ {
-		if _, _, err := s.Register(bad); !errors.Is(err, ErrInvalid) {
+		if err := try(); err != nil {
 			t.Fatalf("after refill, call %d: %v", i, err)
 		}
 	}
-	if _, _, err := s.Register(bad); !errors.Is(err, ErrRate) {
+	if err := try(); !errors.Is(err, ErrRate) {
 		t.Fatalf("the refill exceeded the burst: %v", err)
 	}
 }

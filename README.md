@@ -289,8 +289,8 @@ registration token is scoped, expires (1 h by default) and is single use, bar a
 has declared); a runner that never declares is reclaimed after 1 h; a runner is ephemeral
 unless its token was issued with the persistent opt-in, whatever the runner
 asks for; `Declare` names the runner by its `x-runner-uuid` and
-`x-runner-token` headers only. Register is rate-limited (charged by valid
-registration tokens only) and capped. Fuzz target
+`x-runner-token` headers only. Register is rate-limited per scope (charged only
+by a registration that would succeed) and capped. Fuzz target
 `FuzzRegsvc`.
 
 ## `conformance`: against act

@@ -152,8 +152,7 @@ type Store struct {
 	regs    map[hash]*regToken
 	runners map[string]*runner // by uuid
 	nextID  int64
-	tokens  float64   // rate limiter: tokens now
-	last    time.Time // and when they were counted
+	buckets map[string]*bucket // rate limiter, by scope
 }
 
 // New returns an empty store.
@@ -163,8 +162,7 @@ func New(cfg Config) *Store {
 		cfg:     cfg,
 		regs:    map[hash]*regToken{},
 		runners: map[string]*runner{},
-		tokens:  float64(cfg.RegisterBurst),
-		last:    cfg.Now(),
+		buckets: map[string]*bucket{},
 	}
 }
 
@@ -211,12 +209,35 @@ func (s *Store) IssueRegistration(scope string, ttl time.Duration, persistent bo
 			delete(s.regs, h)
 		}
 	}
+	for sc, b := range s.buckets { // a bucket that has refilled is the same as none
+		if s.refilled(b, now) >= float64(s.cfg.RegisterBurst) {
+			delete(s.buckets, sc)
+		}
+	}
 	if len(s.regs) >= s.cfg.MaxRegTokens {
 		return "", ErrLimit
 	}
 	h := hashOf(tok)
 	s.regs[h] = &regToken{hash: h, scope: scope, expires: now.Add(ttl), persistent: persistent}
 	return tok, nil
+}
+
+// RevokeRegistrationToken withdraws a registration token that has not been
+// used (the admin's way to cancel one that leaked or was issued by mistake). It
+// reports whether a live token was removed. A token already used is left alone:
+// its runner is revoked with Revoke.
+func (s *Store) RevokeRegistrationToken(token string) bool {
+	if len(token) != tokenHexLen {
+		return false
+	}
+	h := hashOf(token)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reg, ok := s.regs[h]; ok && !reg.used {
+		delete(s.regs, h)
+		return true
+	}
+	return false
 }
 
 // RegisterRequest is what the runner sends to Register.
@@ -257,17 +278,33 @@ func validList(l []string, n, each int) bool {
 	return true
 }
 
-func (s *Store) allow(now time.Time) bool {
-	burst := float64(s.cfg.RegisterBurst)
-	s.tokens += now.Sub(s.last).Seconds() * float64(s.cfg.RegisterPerSec)
-	if s.tokens > burst {
-		s.tokens = burst
+// bucket is the token bucket of one scope.
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// refilled is what the bucket holds at now, capped at the burst.
+func (s *Store) refilled(b *bucket, now time.Time) float64 {
+	t := b.tokens + now.Sub(b.last).Seconds()*float64(s.cfg.RegisterPerSec)
+	if burst := float64(s.cfg.RegisterBurst); t > burst {
+		t = burst
 	}
-	s.last = now
-	if s.tokens < 1 {
+	return t
+}
+
+// allow charges the scope's bucket: one scope cannot take another's share.
+func (s *Store) allow(scope string, now time.Time) bool {
+	b := s.buckets[scope]
+	if b == nil {
+		b = &bucket{tokens: float64(s.cfg.RegisterBurst), last: now}
+		s.buckets[scope] = b
+	}
+	b.tokens, b.last = s.refilled(b, now), now
+	if b.tokens < 1 {
 		return false
 	}
-	s.tokens--
+	b.tokens--
 	return true
 }
 
@@ -288,17 +325,16 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.cfg.Now()
-	// The token is validated BEFORE the rate limiter is charged: the limiter
-	// protects the work done for a valid token, and a caller with no credential
-	// must not be able to drain it for the holders of one. The lookup is by the
+	// The token is validated, and so are the request and the single-use rule,
+	// BEFORE the rate limiter is charged: the limiter protects the work of a
+	// registration that would succeed, a caller with no credential (or one that
+	// only replays a spent token or sends a bad name) cannot drain it, and it is
+	// kept per scope so one tenant cannot drain another's. The lookup is by the
 	// hash of the presented value, so its time depends on nothing secret.
 	h := hashOf(req.Token)
 	reg, ok := s.regs[h]
 	if !ok || !equal(reg.hash, h) || !now.Before(reg.expires) {
 		return Runner{}, "", ErrUnauthenticated
-	}
-	if !s.allow(now) {
-		return Runner{}, "", ErrRate
 	}
 	if req.Name == "" || !validText(req.Name, MaxNameBytes) || !validText(req.Version, MaxVersionBytes) ||
 		!validList(req.Labels, MaxLabels, MaxLabelBytes) || !validList(req.Caps, MaxCapabilities, MaxCapabilityLen) {
@@ -307,9 +343,12 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	if reg.used {
 		r := s.runners[reg.runnerUUID]
 		// Once the runner has Declared its first response provably arrived, so
-		// the retry exception is closed.
-		if r == nil || r.Declared || reg.name != req.Name || now.Sub(reg.usedAt) > s.cfg.RetryWindow {
+		// the retry exception is closed; a runner past PendingTTL is gone.
+		if r == nil || r.Declared || s.pendingExpired(r, now) || reg.name != req.Name || now.Sub(reg.usedAt) > s.cfg.RetryWindow {
 			return Runner{}, "", ErrUnauthenticated
+		}
+		if !s.allow(reg.scope, now) {
+			return Runner{}, "", ErrRate
 		}
 		tok, err := s.newToken()
 		if err != nil {
@@ -317,6 +356,9 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 		}
 		r.tokenHash = hashOf(tok)
 		return r.Runner.clone(), tok, nil
+	}
+	if !s.allow(reg.scope, now) {
+		return Runner{}, "", ErrRate
 	}
 	for id, r := range s.runners { // reclaim runners that never declared in time
 		if s.pendingExpired(r, now) {

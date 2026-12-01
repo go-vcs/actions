@@ -1,0 +1,13 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/go-vcs/actions/runnerproto/gen
+plugins:
+  - local: [go, tool, -modfile=../tools/protogen/go.mod, protoc-gen-go]
+    out: gen
+    opt: paths=source_relative
+  - local: [go, tool, -modfile=../tools/protogen/go.mod, protoc-gen-connect-go]
+    out: gen
+    opt: paths=source_relative

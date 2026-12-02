@@ -118,6 +118,10 @@ type regToken struct {
 	scope      string
 	expires    time.Time
 	persistent bool
+	// refusals meters the refusals (a cap or the name) of THIS token, so a token
+	// refused in a loop drains only its own budget, never the scope's acceptance
+	// budget or another token's. It dies with the token.
+	refusals *bucket
 	// set when consumed
 	used       bool
 	usedAt     time.Time
@@ -152,7 +156,7 @@ type Store struct {
 	regs    map[hash]*regToken
 	runners map[string]*runner // by uuid
 	nextID  int64
-	buckets map[string]*bucket // rate limiter, by scope
+	buckets map[string]*bucket // acceptance budget, by scope
 }
 
 // New returns an empty store.
@@ -293,13 +297,31 @@ func (s *Store) refilled(b *bucket, now time.Time) float64 {
 	return t
 }
 
-// allow charges the scope's bucket: one scope cannot take another's share.
+// empty reports, without charging, that b (nil = untouched = full) holds less
+// than one registration.
+func (s *Store) empty(b *bucket, now time.Time) bool {
+	return b != nil && s.refilled(b, now) < 1
+}
+
+// refund gives back one charge taken by take in the same locked step.
+func (s *Store) refund(scope string) {
+	if b := s.buckets[scope]; b != nil {
+		b.tokens++
+	}
+}
+
+// allow charges the scope's acceptance bucket: one scope cannot take another's share.
 func (s *Store) allow(scope string, now time.Time) bool {
 	b := s.buckets[scope]
 	if b == nil {
 		b = &bucket{tokens: float64(s.cfg.RegisterBurst), last: now}
 		s.buckets[scope] = b
 	}
+	return s.take(b, now)
+}
+
+// take charges one registration to b.
+func (s *Store) take(b *bucket, now time.Time) bool {
 	b.tokens, b.last = s.refilled(b, now), now
 	if b.tokens < 1 {
 		return false
@@ -326,11 +348,14 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	defer s.mu.Unlock()
 	now := s.cfg.Now()
 	// The token is validated, and so are the request and the single-use rule,
-	// BEFORE the rate limiter is charged: the limiter protects the work of a
-	// registration that would succeed, a caller with no credential (or one that
-	// only replays a spent token or sends a bad name) cannot drain it, and it is
-	// kept per scope so one tenant cannot drain another's. The lookup is by the
-	// hash of the presented value, so its time depends on nothing secret.
+	// BEFORE anything is charged: a caller with no credential (or one that only
+	// replays a spent token or sends a bad name) drains nothing. Two budgets
+	// follow. The acceptance budget is per scope, charged only for a registration
+	// that is accepted (or a retry), so one tenant cannot drain another's and a
+	// refused attempt cannot drain it. The refusal budget is per TOKEN, charged by
+	// each cap or name refusal, so a token refused in a loop meters only itself and
+	// is answered ErrRate without the runner scans once it is empty. The lookup is
+	// by the hash of the presented value, so its time depends on nothing secret.
 	h := hashOf(req.Token)
 	reg, ok := s.regs[h]
 	if !ok || !equal(reg.hash, h) || !now.Before(reg.expires) {
@@ -352,12 +377,17 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 		}
 		tok, err := s.newToken()
 		if err != nil {
+			s.refund(reg.scope)
 			return Runner{}, "", err
 		}
 		r.tokenHash = hashOf(tok)
 		return r.Runner.clone(), tok, nil
 	}
-	if !s.allow(reg.scope, now) {
+	// An empty budget, the scope's acceptance budget or this token's refusal
+	// budget, is answered before the scans and before the name check: no scan
+	// under the store-wide lock, and no name-existence oracle. The refusal budget
+	// belongs to the token, so draining it blocks only that token.
+	if s.empty(s.buckets[reg.scope], now) || s.empty(reg.refusals, now) {
 		return Runner{}, "", ErrRate
 	}
 	for id, r := range s.runners { // reclaim runners that never declared in time
@@ -365,8 +395,19 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 			delete(s.runners, id)
 		}
 	}
+	// A refusal by a cap or the name is charged to the token's own refusal budget,
+	// never to the scope's acceptance budget nor to another token's: refused
+	// attempts are bounded per token, and they cannot drain the budget of
+	// registrations that would succeed.
+	refuse := func(err error) (Runner, string, error) {
+		if reg.refusals == nil {
+			reg.refusals = &bucket{tokens: float64(s.cfg.RegisterBurst), last: now}
+		}
+		s.take(reg.refusals, now)
+		return Runner{}, "", err
+	}
 	if len(s.runners) >= s.cfg.MaxRunners {
-		return Runner{}, "", ErrLimit
+		return refuse(ErrLimit)
 	}
 	pending := 0
 	for _, r := range s.runners {
@@ -374,21 +415,29 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 			continue
 		}
 		if r.Name == req.Name {
-			return Runner{}, "", ErrNameInUse
+			return refuse(ErrNameInUse)
 		}
 		if !r.Declared {
 			pending++
 		}
 	}
 	if pending >= s.cfg.MaxPending {
-		return Runner{}, "", ErrLimit
+		return refuse(ErrLimit)
+	}
+	// The acceptance charge sits in this same locked step as the checks above and
+	// the insertion below: no window between check and charge. It is refunded if
+	// the random source fails, so nothing is charged for a registration not made.
+	if !s.allow(reg.scope, now) {
+		return Runner{}, "", ErrRate
 	}
 	tok, err := s.newToken()
 	if err != nil {
+		s.refund(reg.scope)
 		return Runner{}, "", err
 	}
 	id, err := s.newUUID()
 	if err != nil {
+		s.refund(reg.scope)
 		return Runner{}, "", err
 	}
 	s.nextID++

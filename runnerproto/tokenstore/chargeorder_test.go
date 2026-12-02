@@ -139,8 +139,8 @@ func TestEmptyBudgetsAreAnsweredWithoutScanning(t *testing.T) {
 	s, _ := newStore(Config{RegisterBurst: 5, RegisterPerSec: 1, MaxPending: 100})
 	tok := reg(t, s, "o/r", false)
 	s.mu.Lock()
-	s.refusals["o/r"] = &bucket{tokens: 0, last: s.cfg.Now()} // refusal budget empty
-	s.runners["x"] = nil                                      // a scan would dereference this
+	s.regs[hashOf(tok)].refusals = &bucket{tokens: 0, last: s.cfg.Now()} // refusal budget empty
+	s.runners["x"] = nil                                                 // a scan would dereference this
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -151,7 +151,7 @@ func TestEmptyBudgetsAreAnsweredWithoutScanning(t *testing.T) {
 		t.Fatalf("empty refusal budget: %v", err)
 	}
 	s.mu.Lock()
-	delete(s.refusals, "o/r")
+	s.regs[hashOf(tok)].refusals = nil
 	s.buckets["o/r"] = &bucket{tokens: 0, last: s.cfg.Now()} // acceptance budget empty
 	s.mu.Unlock()
 	if _, _, err := s.Register(RegisterRequest{Name: "n", Token: tok}); !errors.Is(err, ErrRate) {
@@ -172,5 +172,51 @@ func TestRandomFailureRefundsTheCharge(t *testing.T) {
 		if got := budgetOf(s, "o/r"); got != 10 {
 			t.Fatalf("draw %d: budget %v after a failed draw, want 10", nth, got)
 		}
+	}
+}
+
+// Ported from the #21 review: a token refused in a loop drains only its own
+// refusal budget. Another token of the same scope still registers.
+func TestRefusedLoopOfOneTokenDoesNotBlockAnotherToken(t *testing.T) {
+	s, _ := newStore(Config{}) // default budgets
+	if _, _, err := s.Register(RegisterRequest{Name: "a", Token: reg(t, s, "o/r", false)}); err != nil {
+		t.Fatal(err)
+	}
+	a, b := reg(t, s, "o/r", false), reg(t, s, "o/r", false)
+	for i := 0; i < 600; i++ {
+		s.Register(RegisterRequest{Name: "a", Token: a}) // name in use, every time
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "a", Token: a}); !errors.Is(err, ErrRate) {
+		t.Fatalf("the looping token is not metered: %v", err)
+	}
+	served := 0
+	for i := 0; i < 5; i++ {
+		if _, _, err := s.Register(RegisterRequest{Name: fmt.Sprint("ok", i), Token: reg(t, s, "o/r", false)}); err == nil {
+			served++
+		}
+	}
+	if _, _, err := s.Register(RegisterRequest{Name: "fresh", Token: b}); err != nil {
+		t.Fatalf("another token of the scope was blocked by the loop: %v", err)
+	}
+	if served != 5 {
+		t.Fatalf("served %d of 5 other registrations while one token was refused in a loop", served)
+	}
+}
+
+// The retry path refunds its charge when the random source fails.
+func TestRetryRefundsTheChargeOnAFailedDraw(t *testing.T) {
+	src := &failOnce{src: &counter{}}
+	s, _ := newStore(Config{Rand: src, RegisterBurst: 10, RegisterPerSec: 1})
+	tok := reg(t, s, "o/r", false)
+	if _, _, err := s.Register(RegisterRequest{Name: "a", Token: tok}); err != nil {
+		t.Fatal(err)
+	}
+	before := budgetOf(s, "o/r")
+	src.arm(1)
+	if _, _, err := s.Register(RegisterRequest{Name: "a", Token: tok}); err == nil {
+		t.Fatal("the retry survived a dead source")
+	}
+	if got := budgetOf(s, "o/r"); got != before {
+		t.Fatalf("budget %v after a failed retry draw, was %v", got, before)
 	}
 }

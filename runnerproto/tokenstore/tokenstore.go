@@ -357,9 +357,6 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 		r.tokenHash = hashOf(tok)
 		return r.Runner.clone(), tok, nil
 	}
-	if !s.allow(reg.scope, now) {
-		return Runner{}, "", ErrRate
-	}
 	for id, r := range s.runners { // reclaim runners that never declared in time
 		if s.pendingExpired(r, now) {
 			delete(s.runners, id)
@@ -382,6 +379,13 @@ func (s *Store) Register(req RegisterRequest) (Runner, string, error) {
 	}
 	if pending >= s.cfg.MaxPending {
 		return Runner{}, "", ErrLimit
+	}
+	// Every refusal that does not depend on the budget came first, so a holder of
+	// a valid token cannot drain its scope's budget with registrations that are
+	// refused anyway. The charge sits in this same locked step as the checks
+	// above and the insertion below: no window between check and charge.
+	if !s.allow(reg.scope, now) {
+		return Runner{}, "", ErrRate
 	}
 	tok, err := s.newToken()
 	if err != nil {
